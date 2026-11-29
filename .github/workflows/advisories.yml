@@ -1,0 +1,46 @@
+name: Advisories
+
+# A new RUSTSEC advisory against a crate this contract resolves lands without
+# any push here, and nothing else scans this repo: it commits no lock and its
+# CI runs no audit. Every day this resolves the graph a consumer gets (the
+# engine at `.warrenguard-version`, crates.io at their newest compatible
+# releases) and runs cargo-audit on it with `.cargo/audit.toml`. GitHub mails a
+# failed scheduled run to the user who last changed the cron line.
+
+on:
+  schedule:
+    - cron: "53 5 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit (scheduled)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # The root [patch] redirects the pinned engine git deps to the sibling
+      # checkout, so it must exist for cargo to resolve (same step as ci.yml).
+      - name: checkout warrenguard engine
+        env:
+          ENGINE_TOKEN: ${{ secrets.ENGINE_TOKEN }}
+        run: |
+          set -euo pipefail
+          REV="$(tr -d '[:space:]' < .warrenguard-version)"
+          if [ -n "${ENGINE_TOKEN:-}" ]; then
+            URL="https://x-access-token:${ENGINE_TOKEN}@github.com/WarrenBrowse/warrenguard.git"
+          else
+            URL="https://github.com/WarrenBrowse/warrenguard.git"
+          fi
+          rm -rf ../warrenguard
+          git clone --quiet "${URL}" ../warrenguard
+          git -C ../warrenguard checkout --quiet "${REV}"
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo generate-lockfile
+      - run: cargo audit --deny warnings

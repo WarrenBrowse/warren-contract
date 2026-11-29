@@ -1,0 +1,14 @@
+# cargo-audit configuration for warren-contract, read by the scheduled
+# advisory scan (.github/workflows/advisories.yml). The repo commits no lock:
+# the scan resolves one against the engine pin, which is the graph a consumer
+# with no lock of its own gets. Each ignore carries its reason; it is the
+# engine's (warrenguard/deny.toml), since every entry here reaches this crate
+# through the engine.
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3, via ed25519-dalek: the AVX-512 backend is the
+    # only one affected and 4.x compiles it only on a nightly toolchain. This
+    # crate and its consumers build on pinned stable toolchains. Leaves with
+    # ed25519-dalek 3.
+    "RUSTSEC-2026-0620",
+]
