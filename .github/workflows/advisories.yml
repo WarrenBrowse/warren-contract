@@ -4,8 +4,10 @@ name: Advisories
 # any push here, and nothing else scans this repo: it commits no lock and its
 # CI runs no audit. Every day this resolves the graph a consumer gets (the
 # engine at `.warrenguard-version`, crates.io at their newest compatible
-# releases) and runs cargo-audit on it with `.cargo/audit.toml`. GitHub mails a
-# failed scheduled run to the user who last changed the cron line.
+# releases) and runs cargo-audit on it. Each unaccepted advisory becomes one
+# issue (label advisory-watch), opened once and closed by the scan that stops
+# seeing it; the run stays green whatever it finds, and is red only when the
+# scan cannot be read (shared contract: warren-workspace shared/ci/README.md).
 
 on:
   schedule:
@@ -14,10 +16,15 @@ on:
 
 permissions:
   contents: read
+  issues: write
+
+concurrency:
+  group: advisory-watch
+  cancel-in-progress: false
 
 jobs:
   audit:
-    name: cargo audit (scheduled)
+    name: advisory watch
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -43,4 +50,13 @@ jobs:
         with:
           tool: cargo-audit
       - run: cargo generate-lockfile
-      - run: cargo audit --deny warnings
+      - name: scan the resolved graph and sync the advisory issues
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # cargo audit exits 1 on a finding; the script reads the report.
+          cargo audit --json --file Cargo.lock > "$RUNNER_TEMP/audit.json" || true
+          python3 scripts/ci/advisory_watch.py --scope cargo-main \
+            --accept-from .cargo/audit.toml --accept-from deny.toml \
+            --cargo-audit "Cargo.lock=$RUNNER_TEMP/audit.json"
