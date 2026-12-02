@@ -356,6 +356,17 @@ impl Exit {
     }
 }
 
+/// Whether a fresh selection may dial a node the signed exit list describes
+/// as `active`, weighted `weight` and marked `stale`: active (not withdrawn by
+/// a drain), with a weight above zero, and not stale. The one rule every
+/// consumer of the list asks, whatever type it projects a node onto, so the
+/// API's word that a stale node is a diagnostic and never a candidate cannot
+/// be honoured by one client and missed by another.
+#[must_use]
+pub fn is_candidate_node(active: bool, weight: u64, stale: bool) -> bool {
+    active && weight > 0 && !stale
+}
+
 /// A Warren node: identity + structural role facets + selection metadata.
 ///
 /// `weight == 0` effectively disables the node for weighted selection
@@ -618,14 +629,10 @@ impl WarrenRelay {
         self.stale
     }
 
-    /// Whether a fresh selection may dial this node: active (not withdrawn by
-    /// a drain), with a weight above zero, and not stale. The one rule every
-    /// consumer of the signed list asks, so the API's word that a stale node
-    /// is a diagnostic and never a candidate cannot be honoured by one client
-    /// and missed by another.
+    /// Whether a fresh selection may dial this node ([`is_candidate_node`]).
     #[must_use]
     pub fn is_candidate(&self) -> bool {
-        self.active && self.weight > 0 && !self.stale
+        is_candidate_node(self.active, self.weight, self.stale)
     }
 
     /// `true` if at least one entry dial socket is IPv4.
@@ -785,6 +792,14 @@ mod tests {
             Vec::new(),
             exit,
         )
+    }
+
+    #[test]
+    fn the_candidate_rule_holds_for_a_node_described_by_its_three_marks() {
+        assert!(is_candidate_node(true, 1, false));
+        assert!(!is_candidate_node(false, 100, false));
+        assert!(!is_candidate_node(true, 0, false));
+        assert!(!is_candidate_node(true, 100, true));
     }
 
     #[test]

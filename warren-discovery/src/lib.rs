@@ -70,7 +70,7 @@ pub use pick::{
 pub use query::{IpAvailability, LocationConstraint, WarrenRelayQuery};
 pub use relay::{
     Addr, Egress, Endpoint, Exit, Family, GeoIp, Ingress, Listener, Location, WarrenRelay,
-    WarrenRelayList,
+    WarrenRelayList, is_candidate_node,
 };
 pub use roster::{
     AuthorizeResult, ROSTER_VERSION, RosterEntry, RosterError, SignedRoster, VerifiedRoster,
