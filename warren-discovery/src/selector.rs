@@ -42,7 +42,7 @@ impl WarrenRelaySelector {
     }
 
     /// Builds a selector over a list read at `read`: its stale marks are
-    /// believed while the list is young ([`crate::stale_marks`]), measured
+    /// believed while the list is young ([`crate::ListJudge`]), measured
     /// at each selection.
     ///
     /// `read` is when the list was actually read from the API: [`ListRead::now`]

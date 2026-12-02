@@ -200,7 +200,7 @@ impl ListVersion {
     }
 }
 
-/// Whether a list's stale marks are believed (see [`stale_marks`]).
+/// Whether a list's stale marks are believed (see [`ListJudge`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StaleMarks {
     /// The list is young and shows at least one fresh candidate.
