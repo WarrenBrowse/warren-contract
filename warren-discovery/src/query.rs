@@ -80,7 +80,7 @@ impl WarrenRelayQuery {
     /// `true` if `relay` satisfies every constraint of the query.
     #[must_use]
     pub(crate) fn matches(&self, relay: &WarrenRelay) -> bool {
-        if !relay.is_active() {
+        if !relay.is_candidate() {
             return false;
         }
         if !location_matches(&self.location, relay) {
@@ -174,6 +174,14 @@ mod tests {
             unconstrained.matches(relay),
             "the same exit must keep matching when v6 egress is not required"
         );
+    }
+
+    #[test]
+    fn a_stale_relay_never_matches() {
+        let list = de_kassel_list();
+        let stale = list.relays()[0].clone().with_stale(true);
+
+        assert!(!WarrenRelayQuery::any().matches(&stale));
     }
 
     #[test]

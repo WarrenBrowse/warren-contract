@@ -393,6 +393,9 @@ pub struct WarrenRelay {
     /// reported every naming component, and for a name outside the scheme's
     /// alphabet.
     fleet_name: Option<String>,
+    /// The signed list's verdict that the node missed its heartbeats (v11
+    /// `stale`). `false` when the list carried no mark.
+    stale: bool,
     /// Derived dial target (entry listeners → sockets), cached at
     /// construction so the hot dial path stays cheap.
     endpoint_addr: WarrenExitAddr,
@@ -449,6 +452,7 @@ impl WarrenRelay {
             egress_v6_cap,
             port_forward: None,
             fleet_name: None,
+            stale: false,
             endpoint_addr,
         }
     }
@@ -485,6 +489,7 @@ impl WarrenRelay {
             egress_v6_cap: egress_v6,
             port_forward: None,
             fleet_name: None,
+            stale: false,
             endpoint_addr,
         }
     }
@@ -596,6 +601,31 @@ impl WarrenRelay {
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Sets the signed list's stale mark (v11 `stale`).
+    #[must_use]
+    pub fn with_stale(mut self, stale: bool) -> Self {
+        self.stale = stale;
+        self
+    }
+
+    /// `true` when the signed list says the node stopped reporting to the API
+    /// past its heartbeat window. It stays listed, and active, so a client can
+    /// tell it from a decommissioned node, never so a selection dials it.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Whether a fresh selection may dial this node: active (not withdrawn by
+    /// a drain), with a weight above zero, and not stale. The one rule every
+    /// consumer of the signed list asks, so the API's word that a stale node
+    /// is a diagnostic and never a candidate cannot be honoured by one client
+    /// and missed by another.
+    #[must_use]
+    pub fn is_candidate(&self) -> bool {
+        self.active && self.weight > 0 && !self.stale
     }
 
     /// `true` if at least one entry dial socket is IPv4.
@@ -755,6 +785,39 @@ mod tests {
             Vec::new(),
             exit,
         )
+    }
+
+    #[test]
+    fn a_candidate_is_active_with_a_weight_and_not_stale() {
+        let live = node(Vec::new(), Vec::new());
+        let drained = WarrenRelay::new(
+            pubkey(),
+            ExitId::from_bytes([0xaa; 16]),
+            Location::new("NL", "Amsterdam"),
+            100,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let weightless = WarrenRelay::new(
+            pubkey(),
+            ExitId::from_bytes([0xaa; 16]),
+            Location::new("NL", "Amsterdam"),
+            0,
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        assert!(live.is_candidate());
+        assert!(!drained.is_candidate(), "withdrawn by a drain");
+        assert!(!weightless.is_candidate(), "weighted out");
+        assert!(
+            !live.with_stale(true).is_candidate(),
+            "a stale node is a diagnostic, never a candidate"
+        );
     }
 
     #[test]

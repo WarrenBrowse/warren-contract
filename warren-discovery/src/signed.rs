@@ -912,7 +912,8 @@ pub(crate) fn json_node_to_warren(n: JsonNode) -> Result<WarrenRelay, JsonError>
     .with_cover_domain(n.cover_domain)
     .with_port_forward(n.port_forward)
     .with_tcp_fallback(n.tcp_fallback)
-    .with_fleet_name(n.name))
+    .with_fleet_name(n.name)
+    .with_stale(n.stale == Some(true)))
 }
 
 #[cfg(test)]
@@ -2020,6 +2021,40 @@ mod tests {
         let json = serde_json::to_string(&signed).expect("to_string");
         let verified = verify_signed_relay_list(&json, None).expect("a v11 list must verify");
         assert_eq!(verified.relays.relays().len(), 1);
+    }
+
+    #[test]
+    fn a_stale_node_converts_to_a_relay_that_is_stale_and_not_a_candidate() {
+        // The API keeps a node that stopped reporting `active` for its stale
+        // window: only this mark keeps a fresh selection off it.
+        let key = fixed_server_key();
+        let signed = sign_relay_list_v2(vec![stale_node()], &key, 8, 1_700_000_600, 1_700_086_400);
+        let json = serde_json::to_string(&signed).expect("to_string");
+
+        let verified = verify_signed_relay_list(&json, None).expect("a v11 list verifies");
+
+        let relay = &verified.relays.relays()[0];
+        assert!(relay.is_active());
+        assert!(relay.is_stale());
+        assert!(!relay.is_candidate());
+    }
+
+    #[test]
+    fn a_node_without_the_stale_field_converts_to_a_live_candidate() {
+        // An API that predates v11 sends no mark at all.
+        let key = fixed_server_key();
+        let signed = sign_relay_list(vec![sample_node()], &key, 7, 1_700_000_000, 1_700_086_400);
+        let json = serde_json::to_string(&signed).expect("to_string");
+        assert!(
+            !json.contains("stale"),
+            "the older document carries no mark"
+        );
+
+        let verified = verify_signed_relay_list(&json, None).expect("a v10 list verifies");
+
+        let relay = &verified.relays.relays()[0];
+        assert!(!relay.is_stale());
+        assert!(relay.is_candidate());
     }
 
     /// Staleness is read against the envelope's own `signed_at`, never the
