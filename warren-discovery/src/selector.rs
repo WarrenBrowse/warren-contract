@@ -30,8 +30,13 @@ pub struct WarrenRelaySelector {
 
 impl WarrenRelaySelector {
     /// Builds a selector from a `WarrenRelayList` whose read time is unknown:
-    /// its stale marks are never believed. Use [`Self::read_at`] whenever the
-    /// time the list was read from the API is known.
+    /// its stale marks are never believed. Right only for a list of unknown
+    /// age; a list just fetched or cached with its read time takes
+    /// [`Self::read_at`], and a consumer that holds the signed directory
+    /// takes [`Self::read_with_directory`].
+    ///
+    /// No selector applies the "past its expiry the list withdraws nothing"
+    /// rule of a pinned client: a selector judges its list as unexpired.
     #[must_use]
     pub fn new(relays: WarrenRelayList) -> Self {
         Self {
@@ -63,7 +68,11 @@ impl WarrenRelaySelector {
     /// [`Self::read_at`] judging the list over the nodes the signed directory
     /// names (`directory_keys`), as [`ListJudge`] does for a consumer that
     /// dials from the directory: one fleet, so the selector and that
-    /// consumer cannot disagree on whether the list's marks are believed.
+    /// consumer cannot disagree on whether the list's marks are believed. A
+    /// listed node the directory does not name (added to the list before the
+    /// directory is republished) is never selected here, though
+    /// [`Self::read_at`] selects it: a client can only dial what the signed
+    /// directory names.
     #[must_use]
     pub fn read_with_directory(
         relays: WarrenRelayList,

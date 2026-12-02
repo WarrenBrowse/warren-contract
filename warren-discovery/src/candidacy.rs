@@ -112,6 +112,15 @@ impl Listing {
 /// republished directory; a signed eviction marker distinct from silence
 /// would close it and is not built.
 ///
+/// For operators: the stall shape, in which an absent node becomes unknown,
+/// is produced not only by an API stall but by a directory that names many
+/// nodes which are not live (published before they serve, or left in after a
+/// decommission). While fewer than half of the directory's fleet is listed
+/// fresh, no stale mark and no absence is believed, and the rule withdraws
+/// nothing but drains. A party on the heartbeat path of more than half the
+/// fleet that also sits on a user's path can produce that shape on purpose.
+/// The published directory must name the fleet that actually serves.
+///
 /// A shared cache in front of the API (`public, max-age=60`) can hand out a
 /// list up to 60 s after it was signed: the age is undercounted by that much.
 #[derive(Debug, Clone)]
