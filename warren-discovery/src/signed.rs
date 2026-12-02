@@ -403,6 +403,16 @@ pub struct VerifiedRelayList {
 }
 
 impl VerifiedRelayList {
+    /// The list's version, to tell whether it is newer than one held
+    /// ([`crate::ListVersion::is_newer_than`]).
+    #[must_use]
+    pub fn version(&self) -> crate::ListVersion {
+        crate::ListVersion {
+            generation: self.generation,
+            signed_at: self.signed_at,
+        }
+    }
+
     /// True if `now_unix_secs` is at or past the signed expiry.
     #[must_use]
     pub fn is_expired(&self, now_unix_secs: u64) -> bool {
@@ -2039,6 +2049,23 @@ mod tests {
         assert_eq!(
             relay.marks().candidacy(crate::StaleMarks::Believed),
             crate::Candidacy::Withdrawn
+        );
+    }
+
+    #[test]
+    fn a_verified_list_reports_its_version() {
+        let key = fixed_server_key();
+        let signed = sign_relay_list_v2(vec![sample_node()], &key, 8, 1_700_000_600, 1_700_086_400);
+        let json = serde_json::to_string(&signed).expect("to_string");
+
+        let verified = verify_signed_relay_list(&json, None).expect("verifies");
+
+        assert_eq!(
+            verified.version(),
+            crate::ListVersion {
+                generation: 8,
+                signed_at: 1_700_000_600,
+            }
         );
     }
 

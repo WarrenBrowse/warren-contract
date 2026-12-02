@@ -43,7 +43,8 @@ pub use announcements::{
     sign_announcements, verify_signed_announcements, verify_signed_announcements_any,
 };
 pub use candidacy::{
-    Candidacy, ListRead, NodeMarks, STALE_MARK_MAX_AGE_SECS, StaleMarks, stale_marks,
+    Candidacy, ListRead, ListVersion, Listing, NodeMarks, STALE_MARK_MAX_AGE_SECS, StaleMarks,
+    stale_marks,
 };
 pub use forum_digest::{
     FORUM_DIGEST_VERSION, ForumDigestError, SignedForumDigest, UNREAD_SATURATED,

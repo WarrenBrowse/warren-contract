@@ -52,8 +52,12 @@ impl WarrenRelaySelector {
         }
     }
 
-    /// The list's stale marks, believed or not, now.
-    fn stale_marks(&self) -> StaleMarks {
+    /// Whether the list's stale marks are believed now, at its age: what a
+    /// consumer passes to [`crate::Listing::candidacy`] or
+    /// [`crate::NodeMarks::candidacy`] for nodes it judges itself (an
+    /// unknown read believes none).
+    #[must_use]
+    pub fn stale_marks(&self) -> StaleMarks {
         self.relays
             .stale_marks(self.read.map_or(u64::MAX, |read| read.age_secs()))
     }
@@ -382,6 +386,18 @@ mod tests {
             WarrenRelaySelector::read_at(list, ListRead::now())
                 .select(&WarrenRelayQuery::any())
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_selector_says_whether_its_stale_marks_are_believed() {
+        assert_eq!(
+            WarrenRelaySelector::new(dead_de_live_fr()).stale_marks(),
+            StaleMarks::Ignored
+        );
+        assert_eq!(
+            WarrenRelaySelector::read_at(dead_de_live_fr(), ListRead::now()).stale_marks(),
+            StaleMarks::Believed
         );
     }
 
