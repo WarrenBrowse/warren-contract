@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn a_list_loaded_from_a_cache_is_as_old_as_the_read_saved_beside_it() {
         let read_now = ListRead::now();
-        let saved = read_now.wall_unix_secs - 700;
+        let saved = read_now.wall_unix_secs.saturating_sub(700);
 
         assert!(ListRead::from_saved_wall(saved).age_secs() >= 700);
     }
