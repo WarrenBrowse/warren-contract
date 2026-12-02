@@ -27,8 +27,8 @@ pub struct WarrenRelaySelector {
 
 impl WarrenRelaySelector {
     /// Builds a selector from a `WarrenRelayList` whose read time is unknown:
-    /// its stale marks are never believed. Use [`Self::read_at`] for a list
-    /// the caller just read, or read from a cache it knows the age of.
+    /// its stale marks are never believed. Use [`Self::read_at`] whenever the
+    /// time the list was read from the API is known.
     #[must_use]
     pub fn new(relays: WarrenRelayList) -> Self {
         Self { relays, read: None }
@@ -37,6 +37,13 @@ impl WarrenRelaySelector {
     /// Builds a selector over a list read at `read`: its stale marks are
     /// believed while the list is young ([`crate::stale_marks`]), measured
     /// at each selection.
+    ///
+    /// `read` is when the list was actually read from the API: [`ListRead::now`]
+    /// right after a fetch, [`ListRead::from_saved_wall`] for a list loaded
+    /// from a disk cache, with the wall-clock time saved beside it when it
+    /// was read. A consumer that caches the list must persist that time with
+    /// it; a cached list built with [`ListRead::now`] would look young and
+    /// keep its marks believed for another window after every load.
     #[must_use]
     pub fn read_at(relays: WarrenRelayList, read: ListRead) -> Self {
         Self {

@@ -98,7 +98,16 @@ impl ListRead {
         }
     }
 
-    /// A read now, on both clocks.
+    /// The read of a list loaded from a cache, read from the API at
+    /// `saved_unix_secs` on the wall clock: the time saved beside the cached
+    /// list when it was read, never the time it was loaded. The monotonic
+    /// clock did not see that read, so the wall clock alone ages it.
+    #[must_use]
+    pub fn from_saved_wall(saved_unix_secs: u64) -> Self {
+        Self::at(std::time::Instant::now(), saved_unix_secs)
+    }
+
+    /// A read now, on both clocks: for a list just read from the API.
     #[must_use]
     pub fn now() -> Self {
         let wall_unix_secs = std::time::SystemTime::now()
@@ -255,6 +264,14 @@ mod tests {
         let after_sleep = ListRead::at(mono + std::time::Duration::from_secs(5), 4_600);
 
         assert_eq!(read.age_secs_at(after_sleep), 3_600);
+    }
+
+    #[test]
+    fn a_list_loaded_from_a_cache_is_as_old_as_the_read_saved_beside_it() {
+        let read_now = ListRead::now();
+        let saved = read_now.wall_unix_secs - 700;
+
+        assert!(ListRead::from_saved_wall(saved).age_secs() >= 700);
     }
 
     #[test]
