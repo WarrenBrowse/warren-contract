@@ -4,7 +4,7 @@
 //! multihop / obfuscation / DAITA constraints. Warren = a single Warren exit
 //! QUIC tunnel; geo + IP availability are sufficient.
 
-use crate::WarrenRelay;
+use crate::{StaleMarks, WarrenRelay};
 
 /// Location constraint: none, by country, or by (country, city) pair.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,10 +77,12 @@ impl WarrenRelayQuery {
         self
     }
 
-    /// `true` if `relay` satisfies every constraint of the query.
+    /// `true` if `relay` may be dialled under the list's `stale_marks` and
+    /// satisfies every constraint of the query. The one place a selection
+    /// reads the list's word on a node.
     #[must_use]
-    pub(crate) fn matches(&self, relay: &WarrenRelay) -> bool {
-        if !relay.is_candidate() {
+    pub(crate) fn matches(&self, relay: &WarrenRelay, stale_marks: StaleMarks) -> bool {
+        if !relay.marks().candidacy(stale_marks).may_dial() {
             return false;
         }
         if !location_matches(&self.location, relay) {
@@ -150,7 +152,7 @@ mod tests {
             city: "kassel".to_owned(),
         });
         assert!(
-            query.matches(relay),
+            query.matches(relay, StaleMarks::Believed),
             "city match must be case-insensitive: query 'kassel' vs relay 'Kassel'"
         );
     }
@@ -165,13 +167,13 @@ mod tests {
         let relay = &list.relays()[0];
         let query = WarrenRelayQuery::any().with_require_ipv6_egress(true);
         assert!(
-            !query.matches(relay),
+            !query.matches(relay, StaleMarks::Believed),
             "an exit without proven IPv6 egress must not match"
         );
 
         let unconstrained = WarrenRelayQuery::any();
         assert!(
-            unconstrained.matches(relay),
+            unconstrained.matches(relay, StaleMarks::Believed),
             "the same exit must keep matching when v6 egress is not required"
         );
     }
@@ -181,7 +183,7 @@ mod tests {
         let list = de_kassel_list();
         let stale = list.relays()[0].clone().with_stale(true);
 
-        assert!(!WarrenRelayQuery::any().matches(&stale));
+        assert!(!WarrenRelayQuery::any().matches(&stale, StaleMarks::Believed));
     }
 
     #[test]
@@ -194,7 +196,7 @@ mod tests {
             city: "berlin".to_owned(),
         });
         assert!(
-            !query.matches(relay),
+            !query.matches(relay, StaleMarks::Believed),
             "a different city must not match (Berlin != Kassel)"
         );
     }

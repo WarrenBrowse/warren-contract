@@ -19,6 +19,8 @@ use std::net::{IpAddr, SocketAddr};
 
 use warrenguard_wire::{ExitId, WarrenExitAddr, WarrenPubkey};
 
+use crate::candidacy::{NodeMarks, StaleMarks};
+
 /// Node geolocation (country + city), MANUAL and authoritative for
 /// selection.
 ///
@@ -356,17 +358,6 @@ impl Exit {
     }
 }
 
-/// Whether a fresh selection may dial a node the signed exit list describes
-/// as `active`, weighted `weight` and marked `stale`: active (not withdrawn by
-/// a drain), with a weight above zero, and not stale. The one rule every
-/// consumer of the list asks, whatever type it projects a node onto, so the
-/// API's word that a stale node is a diagnostic and never a candidate cannot
-/// be honoured by one client and missed by another.
-#[must_use]
-pub fn is_candidate_node(active: bool, weight: u64, stale: bool) -> bool {
-    active && weight > 0 && !stale
-}
-
 /// A Warren node: identity + structural role facets + selection metadata.
 ///
 /// `weight == 0` effectively disables the node for weighted selection
@@ -629,10 +620,16 @@ impl WarrenRelay {
         self.stale
     }
 
-    /// Whether a fresh selection may dial this node ([`is_candidate_node`]).
+    /// What the list says of this node for selection; its
+    /// [`NodeMarks::candidacy`] under the list's [`WarrenRelayList::stale_marks`]
+    /// says whether a selection may dial it.
     #[must_use]
-    pub fn is_candidate(&self) -> bool {
-        is_candidate_node(self.active, self.weight, self.stale)
+    pub fn marks(&self) -> NodeMarks {
+        NodeMarks {
+            active: self.active,
+            weight: self.weight,
+            stale: self.stale,
+        }
     }
 
     /// `true` if at least one entry dial socket is IPv4.
@@ -725,6 +722,13 @@ pub struct WarrenRelayList {
 }
 
 impl WarrenRelayList {
+    /// Whether this list's stale marks are believed, read `list_age_secs`
+    /// ago ([`crate::stale_marks`]).
+    #[must_use]
+    pub fn stale_marks(&self, list_age_secs: u64) -> StaleMarks {
+        crate::candidacy::stale_marks(list_age_secs, self.relays.iter().map(WarrenRelay::marks))
+    }
+
     /// Builds a new list from a vector of nodes.
     #[must_use]
     pub fn new(relays: Vec<WarrenRelay>) -> Self {
@@ -795,44 +799,29 @@ mod tests {
     }
 
     #[test]
-    fn the_candidate_rule_holds_for_a_node_described_by_its_three_marks() {
-        assert!(is_candidate_node(true, 1, false));
-        assert!(!is_candidate_node(false, 100, false));
-        assert!(!is_candidate_node(true, 0, false));
-        assert!(!is_candidate_node(true, 100, true));
+    fn a_node_reports_the_three_marks_a_selection_reads() {
+        let marks = node(Vec::new(), Vec::new()).with_stale(true).marks();
+
+        assert_eq!(
+            marks,
+            NodeMarks {
+                active: true,
+                weight: 100,
+                stale: true,
+            }
+        );
     }
 
     #[test]
-    fn a_candidate_is_active_with_a_weight_and_not_stale() {
+    fn a_list_believes_its_stale_marks_only_beside_a_fresh_candidate() {
         let live = node(Vec::new(), Vec::new());
-        let drained = WarrenRelay::new(
-            pubkey(),
-            ExitId::from_bytes([0xaa; 16]),
-            Location::new("NL", "Amsterdam"),
-            100,
-            false,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
-        let weightless = WarrenRelay::new(
-            pubkey(),
-            ExitId::from_bytes([0xaa; 16]),
-            Location::new("NL", "Amsterdam"),
-            0,
-            true,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
+        let dead = live.clone().with_stale(true);
 
-        assert!(live.is_candidate());
-        assert!(!drained.is_candidate(), "withdrawn by a drain");
-        assert!(!weightless.is_candidate(), "weighted out");
-        assert!(
-            !live.with_stale(true).is_candidate(),
-            "a stale node is a diagnostic, never a candidate"
-        );
+        let ordinary = WarrenRelayList::new(vec![live, dead.clone()]);
+        let stalled = WarrenRelayList::new(vec![dead]);
+
+        assert_eq!(ordinary.stale_marks(0), StaleMarks::Believed);
+        assert_eq!(stalled.stale_marks(0), StaleMarks::Ignored);
     }
 
     #[test]

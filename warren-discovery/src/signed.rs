@@ -2036,7 +2036,10 @@ mod tests {
         let relay = &verified.relays.relays()[0];
         assert!(relay.is_active());
         assert!(relay.is_stale());
-        assert!(!relay.is_candidate());
+        assert_eq!(
+            relay.marks().candidacy(crate::StaleMarks::Believed),
+            crate::Candidacy::Withdrawn
+        );
     }
 
     #[test]
@@ -2054,7 +2057,10 @@ mod tests {
 
         let relay = &verified.relays.relays()[0];
         assert!(!relay.is_stale());
-        assert!(relay.is_candidate());
+        assert_eq!(
+            relay.marks().candidacy(crate::StaleMarks::Believed),
+            crate::Candidacy::Candidate
+        );
     }
 
     /// Staleness is read against the envelope's own `signed_at`, never the

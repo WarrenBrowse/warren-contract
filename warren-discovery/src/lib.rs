@@ -18,6 +18,7 @@
 //! state machine calls the Warren backend when selected.
 
 mod announcements;
+mod candidacy;
 mod envelope;
 mod forum_digest;
 mod json_io;
@@ -41,6 +42,7 @@ pub use announcements::{
     ANNOUNCEMENTS_VERSION, AnnouncementsError, SignedAnnouncements, VerifiedAnnouncements,
     sign_announcements, verify_signed_announcements, verify_signed_announcements_any,
 };
+pub use candidacy::{Candidacy, NodeMarks, STALE_MARK_MAX_AGE_SECS, StaleMarks, stale_marks};
 pub use forum_digest::{
     FORUM_DIGEST_VERSION, ForumDigestError, SignedForumDigest, UNREAD_SATURATED,
     VerifiedForumDigest, pack_unread_counts, sign_forum_digest, verify_forum_digest,
@@ -70,7 +72,7 @@ pub use pick::{
 pub use query::{IpAvailability, LocationConstraint, WarrenRelayQuery};
 pub use relay::{
     Addr, Egress, Endpoint, Exit, Family, GeoIp, Ingress, Listener, Location, WarrenRelay,
-    WarrenRelayList, is_candidate_node,
+    WarrenRelayList,
 };
 pub use roster::{
     AuthorizeResult, ROSTER_VERSION, RosterEntry, RosterError, SignedRoster, VerifiedRoster,

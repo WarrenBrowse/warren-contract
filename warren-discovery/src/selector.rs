@@ -5,7 +5,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, RngExt};
 use thiserror::Error;
 
-use crate::{WarrenRelay, WarrenRelayList, WarrenRelayQuery};
+use crate::{StaleMarks, WarrenRelay, WarrenRelayList, WarrenRelayQuery};
 
 /// Errors returned by [`WarrenRelaySelector::select`].
 #[derive(Debug, Error)]
@@ -21,21 +21,40 @@ pub enum SelectorError {
 #[derive(Debug, Clone)]
 pub struct WarrenRelaySelector {
     relays: WarrenRelayList,
+    /// Seconds since the list was read, for its stale marks.
+    list_age_secs: u64,
 }
 
 impl WarrenRelaySelector {
     /// Builds a selector from a `WarrenRelayList`.
     #[must_use]
     pub fn new(relays: WarrenRelayList) -> Self {
-        Self { relays }
+        Self {
+            relays,
+            list_age_secs: 0,
+        }
+    }
+
+    /// The same selector over a list read `list_age_secs` ago: past
+    /// [`crate::STALE_MARK_MAX_AGE_SECS`] its stale marks withdraw nothing.
+    /// A selector built with [`Self::new`] treats its list as just read.
+    #[must_use]
+    pub fn with_list_age(mut self, list_age_secs: u64) -> Self {
+        self.list_age_secs = list_age_secs;
+        self
+    }
+
+    /// The list's stale marks, believed or not, at this selector's age.
+    fn stale_marks(&self) -> StaleMarks {
+        self.relays.stale_marks(self.list_age_secs)
     }
 
     /// Deterministically selects the first matching relay.
     ///
     /// Convenient for tests and cases where weighting is not required.
     /// For weighted selection by `weight`, use
-    /// [`Self::select_with_rng`]. Unlike the weighted path, a `weight == 0`
-    /// relay stays eligible here: this method never consults `weight`.
+    /// [`Self::select_with_rng`]. A `weight == 0` relay is parked and never
+    /// returned, here as on the weighted path.
     ///
     /// # Errors
     ///
@@ -45,7 +64,7 @@ impl WarrenRelaySelector {
         self.relays
             .relays()
             .iter()
-            .find(|relay| query.matches(relay))
+            .find(|relay| query.matches(relay, self.stale_marks()))
             .ok_or(SelectorError::NoRelayMatch)
     }
 
@@ -72,11 +91,12 @@ impl WarrenRelaySelector {
         query: &WarrenRelayQuery,
         rng: &mut R,
     ) -> Result<&WarrenRelay, SelectorError> {
+        let marks = self.stale_marks();
         let candidates: Vec<&WarrenRelay> = self
             .relays
             .relays()
             .iter()
-            .filter(|relay| relay.weight() > 0 && query.matches(relay))
+            .filter(|relay| query.matches(relay, marks))
             .collect();
 
         if candidates.is_empty() {
@@ -164,6 +184,7 @@ impl WarrenRelaySelector {
         excluded: &WarrenRelay,
         rng: &mut R,
     ) -> Result<&WarrenRelay, SelectorError> {
+        let marks = self.stale_marks();
         // Stage 1: same-country preference (excludes current relay).
         let same_country: Vec<&WarrenRelay> = self
             .relays
@@ -172,8 +193,7 @@ impl WarrenRelaySelector {
             .filter(|r| r.endpoint_id() != excluded.endpoint_id())
             .filter(|r| {
                 r.location().country_code() == excluded.location().country_code()
-                    && r.weight() > 0
-                    && query.matches(r)
+                    && query.matches(r, marks)
             })
             .collect();
         if !same_country.is_empty() {
@@ -187,7 +207,7 @@ impl WarrenRelaySelector {
             .relays()
             .iter()
             .filter(|r| r.endpoint_id() != excluded.endpoint_id())
-            .filter(|r| r.weight() > 0 && query.matches(r))
+            .filter(|r| query.matches(r, marks))
             .collect();
         if global.is_empty() {
             return Err(SelectorError::NoRelayMatch);
@@ -266,6 +286,60 @@ mod tests {
             picked.exit_id() == ExitId::from_bytes([1; 16])
                 || picked.exit_id() == ExitId::from_bytes([2; 16]),
             "pick must be one of the two candidates"
+        );
+    }
+
+    #[test]
+    fn a_young_list_never_selects_the_exit_it_marks_stale() {
+        let list = WarrenRelayList::new(vec![relay(1, 100).with_stale(true), relay(2, 1)]);
+        let selector = WarrenRelaySelector::new(list);
+
+        for seed in 0..32 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let picked = selector
+                .select_with_rng(&WarrenRelayQuery::any(), &mut rng)
+                .expect("the live exit");
+            assert_eq!(picked.exit_id(), ExitId::from_bytes([2; 16]));
+        }
+    }
+
+    #[test]
+    fn a_list_where_every_exit_is_stale_still_selects() {
+        // The API stopped recording heartbeats: the marks say nothing about
+        // the exits, and no client must lose every candidate to them.
+        let list = WarrenRelayList::new(vec![relay(1, 100).with_stale(true)]);
+
+        assert!(
+            WarrenRelaySelector::new(list)
+                .select(&WarrenRelayQuery::any())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_stale_mark_past_the_apis_stale_window_withdraws_nothing() {
+        let list = WarrenRelayList::new(vec![relay(1, 100).with_stale(true), relay(2, 1)]);
+        let old = WarrenRelaySelector::new(list).with_list_age(crate::STALE_MARK_MAX_AGE_SECS);
+
+        assert_eq!(
+            old.select(&WarrenRelayQuery::any())
+                .expect("a pick")
+                .exit_id(),
+            ExitId::from_bytes([1; 16])
+        );
+    }
+
+    #[test]
+    fn a_parked_exit_is_never_selected_on_either_path() {
+        let list = WarrenRelayList::new(vec![relay(1, 0), relay(2, 1)]);
+        let selector = WarrenRelaySelector::new(list);
+
+        assert_eq!(
+            selector
+                .select(&WarrenRelayQuery::any())
+                .expect("a pick")
+                .exit_id(),
+            ExitId::from_bytes([2; 16])
         );
     }
 }
