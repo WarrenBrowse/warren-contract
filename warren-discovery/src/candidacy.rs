@@ -67,25 +67,90 @@ impl NodeMarks {
         }
     }
 
-    /// Active, weighted and not stale: what a list must show at least once
-    /// for its stale marks to be believed.
-    fn is_fresh_candidate(self) -> bool {
-        self.active && self.weight > 0 && !self.stale
+    /// Active and weighted: part of the fleet that serves.
+    fn serves(self) -> bool {
+        self.active && self.weight > 0
+    }
+}
+
+/// When a list was read, on both clocks.
+///
+/// The monotonic clock does not count a device's sleep (`CLOCK_UPTIME_RAW`
+/// on macOS, `CLOCK_MONOTONIC` on Linux, which is what `Instant` reads), so a
+/// list read before an hour asleep would still look young on it; the wall
+/// clock counts the sleep but can be stepped back. The age is the larger of
+/// the two, so a sleep ages a list and a clock stepped back cannot make it
+/// younger than the monotonic clock says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListRead {
+    mono: std::time::Instant,
+    wall_unix_secs: u64,
+}
+
+impl ListRead {
+    /// A read at `mono` on the monotonic clock and `wall_unix_secs` on the
+    /// wall clock.
+    #[must_use]
+    pub fn at(mono: std::time::Instant, wall_unix_secs: u64) -> Self {
+        Self {
+            mono,
+            wall_unix_secs,
+        }
+    }
+
+    /// A read now, on both clocks.
+    #[must_use]
+    pub fn now() -> Self {
+        let wall_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Self::at(std::time::Instant::now(), wall_unix_secs)
+    }
+
+    /// Seconds from this read to `later`.
+    #[must_use]
+    pub fn age_secs_at(&self, later: ListRead) -> u64 {
+        let mono = later.mono.saturating_duration_since(self.mono).as_secs();
+        let wall = later.wall_unix_secs.saturating_sub(self.wall_unix_secs);
+        mono.max(wall)
+    }
+
+    /// Seconds from this read to now.
+    #[must_use]
+    pub fn age_secs(&self) -> u64 {
+        self.age_secs_at(Self::now())
     }
 }
 
 /// Whether the stale marks of a list read `list_age_secs` ago, listing
 /// `nodes`, are believed: only while the list is younger than
-/// [`STALE_MARK_MAX_AGE_SECS`], and only when it shows at least one fresh
-/// candidate. A list in which every node is stale or withdrawn is evidence
-/// about the API (it stopped recording heartbeats, the 2026-08-29 class), not
-/// about the exits, and believing it would leave every client with nothing.
-/// Drains and zero weights are not affected: they are the operator's word.
+/// [`STALE_MARK_MAX_AGE_SECS`] (pass `u64::MAX` for a list of unknown age,
+/// which believes nothing), and only while at least half the active,
+/// weighted fleet it lists is fresh.
+///
+/// A list in which most nodes are stale says something about the API, not
+/// about the exits: the API stopped recording heartbeats (the 2026-08-29
+/// class), or a party on the heartbeat path to the API drops most of them.
+/// Believing it would empty or concentrate every client's choice; at least
+/// half fresh keeps the ordinary case (one dead exit among live ones, and
+/// one of two) believed. Drains and zero weights are not affected: they are
+/// the operator's word.
+///
+/// A shared cache in front of the API (`public, max-age=60`) can hand out a
+/// list up to 60 s old as if just signed: a client then undercounts the age
+/// by up to that much.
 #[must_use]
 pub fn stale_marks(list_age_secs: u64, nodes: impl IntoIterator<Item = NodeMarks>) -> StaleMarks {
-    if list_age_secs < STALE_MARK_MAX_AGE_SECS
-        && nodes.into_iter().any(NodeMarks::is_fresh_candidate)
-    {
+    if list_age_secs >= STALE_MARK_MAX_AGE_SECS {
+        return StaleMarks::Ignored;
+    }
+    let (serving, fresh) = nodes
+        .into_iter()
+        .filter(|n| n.serves())
+        .fold((0u64, 0u64), |(serving, fresh), n| {
+            (serving + 1, fresh + u64::from(!n.stale))
+        });
+    if fresh > 0 && fresh * 2 >= serving {
         StaleMarks::Believed
     } else {
         StaleMarks::Ignored
@@ -150,6 +215,56 @@ mod tests {
 
         assert_eq!(marks, StaleMarks::Ignored);
         assert_eq!(DEAD.candidacy(marks), Candidacy::Unknown);
+    }
+
+    #[test]
+    fn a_mark_is_believed_while_at_least_half_the_weighted_fleet_is_fresh() {
+        // One exit let through a heartbeat path that drops the others must
+        // not make every mark believed: whoever holds that path would move
+        // every preferring client onto it.
+        assert_eq!(stale_marks(30, [LIVE, DEAD]), StaleMarks::Believed);
+        assert_eq!(
+            stale_marks(30, [LIVE, LIVE, DEAD, DEAD]),
+            StaleMarks::Believed
+        );
+        assert_eq!(stale_marks(30, [LIVE, DEAD, DEAD]), StaleMarks::Ignored);
+        assert_eq!(
+            stale_marks(30, [LIVE, DEAD, DEAD, DRAINED, PARKED]),
+            StaleMarks::Ignored,
+            "a drained or parked node is not part of the fleet that serves"
+        );
+        assert_eq!(
+            stale_marks(30, [LIVE, DEAD, DRAINED, DRAINED]),
+            StaleMarks::Believed
+        );
+    }
+
+    #[test]
+    fn a_list_of_unknown_age_believes_no_mark() {
+        assert_eq!(
+            stale_marks(u64::MAX, [LIVE, LIVE, DEAD]),
+            StaleMarks::Ignored
+        );
+    }
+
+    #[test]
+    fn a_device_sleep_ages_a_list_its_monotonic_clock_did_not_see_age() {
+        let mono = std::time::Instant::now();
+        let read = ListRead::at(mono, 1_000);
+
+        let after_sleep = ListRead::at(mono + std::time::Duration::from_secs(5), 4_600);
+
+        assert_eq!(read.age_secs_at(after_sleep), 3_600);
+    }
+
+    #[test]
+    fn a_wall_clock_stepped_back_does_not_make_a_list_younger() {
+        let mono = std::time::Instant::now();
+        let read = ListRead::at(mono, 1_000);
+
+        let stepped_back = ListRead::at(mono + std::time::Duration::from_secs(700), 900);
+
+        assert_eq!(read.age_secs_at(stepped_back), 700);
     }
 
     #[test]

@@ -42,7 +42,9 @@ pub use announcements::{
     ANNOUNCEMENTS_VERSION, AnnouncementsError, SignedAnnouncements, VerifiedAnnouncements,
     sign_announcements, verify_signed_announcements, verify_signed_announcements_any,
 };
-pub use candidacy::{Candidacy, NodeMarks, STALE_MARK_MAX_AGE_SECS, StaleMarks, stale_marks};
+pub use candidacy::{
+    Candidacy, ListRead, NodeMarks, STALE_MARK_MAX_AGE_SECS, StaleMarks, stale_marks,
+};
 pub use forum_digest::{
     FORUM_DIGEST_VERSION, ForumDigestError, SignedForumDigest, UNREAD_SATURATED,
     VerifiedForumDigest, pack_unread_counts, sign_forum_digest, verify_forum_digest,
