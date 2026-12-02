@@ -79,7 +79,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 ```
 
 The `seal` feature (minting and opening attribution tags) is enabled by
 warren-api alone; without `--all-features` its vector replay does not run.
+The rustdoc line is CI's own gate: a doc link to a private item passes the
+three checks above and fails the run.
