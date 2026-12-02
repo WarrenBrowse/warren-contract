@@ -19,7 +19,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use warrenguard_wire::{ExitId, WarrenExitAddr, WarrenPubkey};
 
-use crate::candidacy::{NodeMarks, StaleMarks};
+use crate::candidacy::NodeMarks;
 
 /// Node geolocation (country + city), MANUAL and authoritative for
 /// selection.
@@ -620,9 +620,8 @@ impl WarrenRelay {
         self.stale
     }
 
-    /// What the list says of this node for selection; its
-    /// [`NodeMarks::candidacy`] under the list's [`WarrenRelayList::stale_marks`]
-    /// says whether a selection may dial it.
+    /// What the list says of this node for selection, for a
+    /// [`crate::ListJudge`].
     #[must_use]
     pub fn marks(&self) -> NodeMarks {
         NodeMarks {
@@ -722,13 +721,6 @@ pub struct WarrenRelayList {
 }
 
 impl WarrenRelayList {
-    /// Whether this list's stale marks are believed, read `list_age_secs`
-    /// ago ([`crate::stale_marks`]).
-    #[must_use]
-    pub fn stale_marks(&self, list_age_secs: u64) -> StaleMarks {
-        crate::candidacy::stale_marks(list_age_secs, self.relays.iter().map(WarrenRelay::marks))
-    }
-
     /// Builds a new list from a vector of nodes.
     #[must_use]
     pub fn new(relays: Vec<WarrenRelay>) -> Self {
@@ -810,18 +802,6 @@ mod tests {
                 stale: true,
             }
         );
-    }
-
-    #[test]
-    fn a_list_believes_its_stale_marks_only_beside_a_fresh_candidate() {
-        let live = node(Vec::new(), Vec::new());
-        let dead = live.clone().with_stale(true);
-
-        let ordinary = WarrenRelayList::new(vec![live, dead.clone()]);
-        let stalled = WarrenRelayList::new(vec![dead]);
-
-        assert_eq!(ordinary.stale_marks(0), StaleMarks::Believed);
-        assert_eq!(stalled.stale_marks(0), StaleMarks::Ignored);
     }
 
     #[test]

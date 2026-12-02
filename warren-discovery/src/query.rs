@@ -4,7 +4,7 @@
 //! multihop / obfuscation / DAITA constraints. Warren = a single Warren exit
 //! QUIC tunnel; geo + IP availability are sufficient.
 
-use crate::{StaleMarks, WarrenRelay};
+use crate::{ListJudge, WarrenRelay};
 
 /// Location constraint: none, by country, or by (country, city) pair.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -81,8 +81,8 @@ impl WarrenRelayQuery {
     /// satisfies every constraint of the query. The one place a selection
     /// reads the list's word on a node.
     #[must_use]
-    pub(crate) fn matches(&self, relay: &WarrenRelay, stale_marks: StaleMarks) -> bool {
-        if !relay.marks().candidacy(stale_marks).may_dial() {
+    pub(crate) fn matches(&self, relay: &WarrenRelay, judge: &ListJudge) -> bool {
+        if !judge.candidacy(relay.endpoint_id().as_bytes()).may_dial() {
             return false;
         }
         if !location_matches(&self.location, relay) {
@@ -125,6 +125,22 @@ mod tests {
     use super::*;
     use crate::WarrenRelayList;
 
+    /// The list judged over itself, just read.
+    fn judged(list: &WarrenRelayList) -> ListJudge {
+        judged_with(&list.relays().iter().collect::<Vec<_>>())
+    }
+
+    fn judged_with(relays: &[&WarrenRelay]) -> ListJudge {
+        ListJudge::new(
+            relays.iter().map(|r| *r.endpoint_id().as_bytes()),
+            relays
+                .iter()
+                .map(|r| (*r.endpoint_id().as_bytes(), r.marks())),
+            0,
+            false,
+        )
+    }
+
     /// A single active relay in `DE` / `Kassel` (upstream-cased city),
     /// built through the real JSON ingest path.
     fn de_kassel_list() -> WarrenRelayList {
@@ -152,7 +168,7 @@ mod tests {
             city: "kassel".to_owned(),
         });
         assert!(
-            query.matches(relay, StaleMarks::Believed),
+            query.matches(relay, &judged(&list)),
             "city match must be case-insensitive: query 'kassel' vs relay 'Kassel'"
         );
     }
@@ -167,13 +183,13 @@ mod tests {
         let relay = &list.relays()[0];
         let query = WarrenRelayQuery::any().with_require_ipv6_egress(true);
         assert!(
-            !query.matches(relay, StaleMarks::Believed),
+            !query.matches(relay, &judged(&list)),
             "an exit without proven IPv6 egress must not match"
         );
 
         let unconstrained = WarrenRelayQuery::any();
         assert!(
-            unconstrained.matches(relay, StaleMarks::Believed),
+            unconstrained.matches(relay, &judged(&list)),
             "the same exit must keep matching when v6 egress is not required"
         );
     }
@@ -183,7 +199,18 @@ mod tests {
         let list = de_kassel_list();
         let stale = list.relays()[0].clone().with_stale(true);
 
-        assert!(!WarrenRelayQuery::any().matches(&stale, StaleMarks::Believed));
+        let fresh = crate::WarrenRelay::from_public(
+            warrenguard_wire::WarrenPubkey::from_bytes([7; 32]),
+            warrenguard_wire::ExitId::from_bytes([7; 16]),
+            crate::Location::new("FR", "Paris"),
+            100,
+            true,
+            Vec::new(),
+            true,
+            false,
+        );
+
+        assert!(!WarrenRelayQuery::any().matches(&stale, &judged_with(&[&fresh, &stale])));
     }
 
     #[test]
@@ -196,7 +223,7 @@ mod tests {
             city: "berlin".to_owned(),
         });
         assert!(
-            !query.matches(relay, StaleMarks::Believed),
+            !query.matches(relay, &judged(&list)),
             "a different city must not match (Berlin != Kassel)"
         );
     }

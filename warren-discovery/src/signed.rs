@@ -2047,7 +2047,9 @@ mod tests {
         assert!(relay.is_active());
         assert!(relay.is_stale());
         assert_eq!(
-            relay.marks().candidacy(crate::StaleMarks::Believed),
+            relay
+                .marks()
+                .candidacy(crate::candidacy::StaleMarks::Believed),
             crate::Candidacy::Withdrawn
         );
     }
@@ -2085,7 +2087,9 @@ mod tests {
         let relay = &verified.relays.relays()[0];
         assert!(!relay.is_stale());
         assert_eq!(
-            relay.marks().candidacy(crate::StaleMarks::Believed),
+            relay
+                .marks()
+                .candidacy(crate::candidacy::StaleMarks::Believed),
             crate::Candidacy::Candidate
         );
     }

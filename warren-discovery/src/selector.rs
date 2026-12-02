@@ -5,7 +5,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, RngExt};
 use thiserror::Error;
 
-use crate::{Candidacy, ListRead, StaleMarks, WarrenRelay, WarrenRelayList, WarrenRelayQuery};
+use crate::{ListJudge, ListRead, WarrenRelay, WarrenRelayList, WarrenRelayQuery};
 
 /// Errors returned by [`WarrenRelaySelector::select`].
 #[derive(Debug, Error)]
@@ -23,6 +23,9 @@ pub struct WarrenRelaySelector {
     relays: WarrenRelayList,
     /// When the list was read, for its stale marks; `None` when unknown.
     read: Option<ListRead>,
+    /// The keys the signed directory names, when the consumer holds it: the
+    /// fleet the list is judged over. `None` judges the list over itself.
+    directory: Option<Vec<[u8; 32]>>,
 }
 
 impl WarrenRelaySelector {
@@ -31,7 +34,11 @@ impl WarrenRelaySelector {
     /// time the list was read from the API is known.
     #[must_use]
     pub fn new(relays: WarrenRelayList) -> Self {
-        Self { relays, read: None }
+        Self {
+            relays,
+            read: None,
+            directory: None,
+        }
     }
 
     /// Builds a selector over a list read at `read`: its stale marks are
@@ -49,17 +56,49 @@ impl WarrenRelaySelector {
         Self {
             relays,
             read: Some(read),
+            directory: None,
         }
     }
 
-    /// Whether the list's stale marks are believed now, at its age: what a
-    /// consumer passes to [`crate::Listing::candidacy`] or
-    /// [`crate::NodeMarks::candidacy`] for nodes it judges itself (an
-    /// unknown read believes none).
+    /// [`Self::read_at`] judging the list over the nodes the signed directory
+    /// names (`directory_keys`), as [`ListJudge`] does for a consumer that
+    /// dials from the directory: one fleet, so the selector and that
+    /// consumer cannot disagree on whether the list's marks are believed.
     #[must_use]
-    pub fn stale_marks(&self) -> StaleMarks {
-        self.relays
-            .stale_marks(self.read.map_or(u64::MAX, |read| read.age_secs()))
+    pub fn read_with_directory(
+        relays: WarrenRelayList,
+        directory_keys: Vec<[u8; 32]>,
+        read: ListRead,
+    ) -> Self {
+        Self {
+            relays,
+            read: Some(read),
+            directory: Some(directory_keys),
+        }
+    }
+
+    /// The list judged now, at its age.
+    fn judge(&self) -> ListJudge {
+        let listed = self
+            .relays
+            .relays()
+            .iter()
+            .map(|relay| (*relay.endpoint_id().as_bytes(), relay.marks()));
+        let directory = match &self.directory {
+            Some(keys) => keys.clone(),
+            None => self
+                .relays
+                .relays()
+                .iter()
+                .map(|relay| *relay.endpoint_id().as_bytes())
+                .collect(),
+        };
+        ListJudge::new(
+            directory,
+            listed,
+            self.read.map_or(u64::MAX, |read| read.age_secs()),
+            false,
+        )
     }
 
     /// The relays a selection draws from: those `query` matches and `keep`
@@ -70,17 +109,21 @@ impl WarrenRelaySelector {
         query: &WarrenRelayQuery,
         keep: impl Fn(&WarrenRelay) -> bool,
     ) -> Vec<&WarrenRelay> {
-        let marks = self.stale_marks();
+        let judge = self.judge();
         let matching: Vec<&WarrenRelay> = self
             .relays
             .relays()
             .iter()
-            .filter(|relay| keep(relay) && query.matches(relay, marks))
+            .filter(|relay| keep(relay) && query.matches(relay, &judge))
             .collect();
         let fresh: Vec<&WarrenRelay> = matching
             .iter()
             .copied()
-            .filter(|relay| relay.marks().candidacy(marks) == Candidacy::Candidate)
+            .filter(|relay| {
+                judge
+                    .candidacy(relay.endpoint_id().as_bytes())
+                    .serves_a_return()
+            })
             .collect();
         if fresh.is_empty() { matching } else { fresh }
     }
@@ -390,15 +433,20 @@ mod tests {
     }
 
     #[test]
-    fn a_selector_says_whether_its_stale_marks_are_believed() {
-        assert_eq!(
-            WarrenRelaySelector::new(dead_de_live_fr()).stale_marks(),
-            StaleMarks::Ignored
-        );
-        assert_eq!(
-            WarrenRelaySelector::read_at(dead_de_live_fr(), ListRead::now()).stale_marks(),
-            StaleMarks::Believed
-        );
+    fn a_selector_given_the_directory_judges_the_list_over_the_same_fleet() {
+        // The directory names two more exits the list dropped: most of the
+        // fleet is gone, so the stale mark is not believed there, while the
+        // list alone would believe it.
+        let directory = vec![[1; 32], [2; 32], [3; 32], [4; 32]];
+        let query = WarrenRelayQuery::any()
+            .with_location(crate::LocationConstraint::Country("de".to_owned()));
+
+        let list_only = WarrenRelaySelector::read_at(dead_de_live_fr(), ListRead::now());
+        let over_directory =
+            WarrenRelaySelector::read_with_directory(dead_de_live_fr(), directory, ListRead::now());
+
+        assert!(list_only.select(&query).is_err());
+        assert!(over_directory.select(&query).is_ok());
     }
 
     #[test]

@@ -54,20 +54,12 @@ impl Candidacy {
     }
 }
 
-/// What the signed exit list says of a node the client knows from the signed
-/// multihop directory: the list carries it, with its marks, or it does not.
-///
-/// The API drops a node from the list once its last heartbeat is 690 s old
-/// (its 90 s TTL plus the 600 s it shows it stale), and at once when an
-/// operator evicts it; the directory, published by an operator, still names
-/// it until it is republished. So absence says what a stale mark says, for
-/// longer, and is judged the same way: it withdraws a node only under a list
-/// whose marks are believed, and is unknown otherwise. Read as a withdrawal
-/// whatever the list, it would wall every pinned client once an API stall
-/// outlasts 690 s (the 2026-08-29 class); read as nothing, it would let a
-/// client dial a node dead for hours for ever.
+/// What the signed exit list says of a node the signed directory names: the
+/// list carries it, with its marks, or it does not. Only [`ListJudge`] builds
+/// one, from the directory and the list together, so no consumer can judge an
+/// absence without handing the directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Listing {
+pub(crate) enum Listing {
     /// The list carries the node, with these marks.
     Listed(NodeMarks),
     /// The directory names the node and the list does not carry it.
@@ -81,17 +73,6 @@ impl From<NodeMarks> for Listing {
 }
 
 impl Listing {
-    /// What a selection may do with the node, under the list's
-    /// [`StaleMarks`].
-    #[must_use]
-    pub fn candidacy(self, stale_marks: StaleMarks) -> Candidacy {
-        match (self, stale_marks) {
-            (Listing::Listed(marks), _) => marks.candidacy(stale_marks),
-            (Listing::Absent, StaleMarks::Believed) => Candidacy::Withdrawn,
-            (Listing::Absent, StaleMarks::Ignored) => Candidacy::Unknown,
-        }
-    }
-
     /// Part of the fleet the fresh share is counted over: listed active and
     /// weighted, or absent (an absent node is not the operator's drain).
     fn in_fleet(self) -> bool {
@@ -104,6 +85,95 @@ impl Listing {
     /// Listed active, weighted and not stale.
     fn is_fresh(self) -> bool {
         matches!(self, Listing::Listed(marks) if marks.serves() && !marks.stale)
+    }
+}
+
+/// The signed exit list judged over the signed multihop directory, read at a
+/// known age: the one place a consumer asks what it may do with an exit.
+///
+/// The rule:
+/// - a node listed drained or weighted to zero is withdrawn while the list's
+///   signature holds;
+/// - a node listed stale is withdrawn while the list is younger than
+///   [`STALE_MARK_MAX_AGE_SECS`] and at least half the directory's fleet is
+///   listed fresh, and unknown otherwise (a marked node is one the operator
+///   has not evicted, so the mark lapses with the API's own window);
+/// - a node the directory names and the list does not carry (dead past the
+///   API's 690 s window, or evicted, `POST /v1/admin/exits/{pubkey}/evict`)
+///   is withdrawn while the list held shows at least half the fleet fresh,
+///   whatever its age and after its expiry too, so a party that blocks the API
+///   cannot make an evicted exit dialable by waiting. It is unknown only in
+///   the stall shape, a list in which most of the fleet is absent or stale,
+///   which only the signer can produce (the 2026-08-29 class: a pinned client
+///   must not be walled by it).
+///
+/// Residual, by design: during a genuine API stall an evicted exit the
+/// directory still names can be dialled. The lasting eviction is a
+/// republished directory; a signed eviction marker distinct from silence
+/// would close it and is not built.
+///
+/// A shared cache in front of the API (`public, max-age=60`) can hand out a
+/// list up to 60 s after it was signed: the age is undercounted by that much.
+#[derive(Debug, Clone)]
+pub struct ListJudge {
+    listings: std::collections::HashMap<[u8; 32], Listing>,
+    stale_believed: bool,
+    most_fleet_fresh: bool,
+    list_withdraws: bool,
+}
+
+impl ListJudge {
+    /// Judges `list` (each listed node's key and marks) over the nodes the
+    /// signed directory names (`directory_keys`, a key named twice counted
+    /// once), for a list read `list_age_secs` ago (`u64::MAX` when the read
+    /// time is unknown: [`ListRead::age_secs`]) and past its signed expiry or
+    /// not. A consumer that selects among listed nodes only, with no
+    /// directory, passes the list's own keys as the directory.
+    #[must_use]
+    pub fn new(
+        directory_keys: impl IntoIterator<Item = [u8; 32]>,
+        list: impl IntoIterator<Item = ([u8; 32], NodeMarks)>,
+        list_age_secs: u64,
+        list_expired: bool,
+    ) -> Self {
+        let listed: std::collections::HashMap<[u8; 32], NodeMarks> = list.into_iter().collect();
+        let listings: std::collections::HashMap<[u8; 32], Listing> = directory_keys
+            .into_iter()
+            .map(|key| {
+                let listing = listed
+                    .get(&key)
+                    .map_or(Listing::Absent, |marks| Listing::Listed(*marks));
+                (key, listing)
+            })
+            .collect();
+        let most_fleet_fresh = most_fleet_fresh(listings.values().copied());
+        Self {
+            stale_believed: list_age_secs < STALE_MARK_MAX_AGE_SECS && most_fleet_fresh,
+            most_fleet_fresh,
+            list_withdraws: !list_expired,
+            listings,
+        }
+    }
+
+    /// What a selection may do with the node of `key`: ask
+    /// [`Candidacy::may_dial`] with no session, and
+    /// [`Candidacy::serves_a_return`] to leave a working fallback for it. A
+    /// key the directory does not name has nothing to dial: withdrawn.
+    #[must_use]
+    pub fn candidacy(&self, key: &[u8; 32]) -> Candidacy {
+        match self.listings.get(key) {
+            None => Candidacy::Withdrawn,
+            Some(Listing::Absent) if self.most_fleet_fresh => Candidacy::Withdrawn,
+            Some(Listing::Absent) => Candidacy::Unknown,
+            // A list past its signed expiry withdraws nothing it lists: the
+            // pin wins over a list nobody can refresh.
+            Some(Listing::Listed(_)) if !self.list_withdraws => Candidacy::Candidate,
+            Some(Listing::Listed(marks)) => marks.candidacy(if self.stale_believed {
+                StaleMarks::Believed
+            } else {
+                StaleMarks::Ignored
+            }),
+        }
     }
 }
 
@@ -132,7 +202,7 @@ impl ListVersion {
 
 /// Whether a list's stale marks are believed (see [`stale_marks`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StaleMarks {
+pub(crate) enum StaleMarks {
     /// The list is young and shows at least one fresh candidate.
     Believed,
     /// The list is too old, or every node it lists is stale or withdrawn.
@@ -144,7 +214,7 @@ impl NodeMarks {
     /// [`StaleMarks`]. A drain or a zero weight withdraws the node whatever
     /// the marks; only a stale mark depends on them.
     #[must_use]
-    pub fn candidacy(self, stale_marks: StaleMarks) -> Candidacy {
+    pub(crate) fn candidacy(self, stale_marks: StaleMarks) -> Candidacy {
         match (self.active && self.weight > 0, self.stale, stale_marks) {
             (false, _, _) => Candidacy::Withdrawn,
             (true, false, _) => Candidacy::Candidate,
@@ -229,42 +299,33 @@ impl ListRead {
     }
 }
 
-/// Whether the stale marks of a list read `list_age_secs` ago are believed:
-/// only while the list is younger than [`STALE_MARK_MAX_AGE_SECS`] (pass
-/// `u64::MAX` for a list of unknown age, which believes nothing), and only
-/// while at least half the fleet is listed fresh. `nodes` is the fleet: the
-/// nodes the list carries, or, for a consumer that dials from the signed
-/// directory, every node the directory names, as [`Listing::Absent`] when
-/// the list does not carry it. A drained or parked node is not counted; an
-/// absent one is, so a list that dropped most of the fleet believes nothing.
-///
-/// A list in which most nodes are stale says something about the API, not
-/// about the exits: the API stopped recording heartbeats (the 2026-08-29
-/// class), or a party on the heartbeat path to the API drops most of them.
-/// Believing it would empty or concentrate every client's choice; at least
-/// half fresh keeps the ordinary case (one dead exit among live ones, and
-/// one of two) believed. Drains and zero weights are not affected: they are
-/// the operator's word.
-///
-/// A shared cache in front of the API (`public, max-age=60`) can hand out a
-/// list up to 60 s old as if just signed: a client then undercounts the age
-/// by up to that much.
-#[must_use]
-pub fn stale_marks(
-    list_age_secs: u64,
-    nodes: impl IntoIterator<Item = impl Into<Listing>>,
-) -> StaleMarks {
-    if list_age_secs >= STALE_MARK_MAX_AGE_SECS {
-        return StaleMarks::Ignored;
-    }
+/// Whether at least half the fleet is listed fresh: listed active, weighted
+/// and not stale. The fleet is the directory's nodes, a drained or parked one
+/// left out and an absent one counted, so a list that dropped or marked most
+/// of the fleet (an API that stopped recording heartbeats, or a party on the
+/// heartbeat path that drops most of them) is evidence about the API and
+/// believes nothing. At least half keeps the ordinary case (one dead exit
+/// among live ones, and one of two) believed.
+fn most_fleet_fresh(nodes: impl IntoIterator<Item = Listing>) -> bool {
     let (serving, fresh) = nodes
         .into_iter()
-        .map(Into::into)
-        .filter(|n: &Listing| n.in_fleet())
+        .filter(|n| n.in_fleet())
         .fold((0u64, 0u64), |(serving, fresh), n| {
             (serving + 1, fresh + u64::from(n.is_fresh()))
         });
-    if fresh > 0 && fresh * 2 >= serving {
+    fresh > 0 && fresh * 2 >= serving
+}
+
+/// Whether the stale marks of a list read `list_age_secs` ago, over `nodes`,
+/// are believed: young, and most of the fleet fresh.
+#[cfg(test)]
+fn stale_marks(
+    list_age_secs: u64,
+    nodes: impl IntoIterator<Item = impl Into<Listing>>,
+) -> StaleMarks {
+    if list_age_secs < STALE_MARK_MAX_AGE_SECS
+        && most_fleet_fresh(nodes.into_iter().map(Into::into))
+    {
         StaleMarks::Believed
     } else {
         StaleMarks::Ignored
@@ -381,57 +442,81 @@ mod tests {
 
     use Listing::{Absent, Listed};
 
+    /// A judge over a directory of `n` nodes keyed 1..=n, the list carrying
+    /// `listed` of them with their marks.
+    fn judge(n: u8, listed: &[(u8, NodeMarks)], age: u64, expired: bool) -> ListJudge {
+        ListJudge::new(
+            (1..=n).map(|k| [k; 32]),
+            listed.iter().map(|&(k, marks)| ([k; 32], marks)),
+            age,
+            expired,
+        )
+    }
+
     #[test]
     fn an_exit_dead_for_an_hour_among_live_ones_stays_withdrawn_once_the_list_drops_it() {
-        // Stale from about 61 s after its death, dropped at 690 s: the same
-        // verdict before and after the drop.
-        let stale = stale_marks(30, [LIVE, LIVE, DEAD]);
-        assert_eq!(DEAD.candidacy(stale), Candidacy::Withdrawn);
+        // Stale from about 61 s after its death, dropped at 690 s.
+        let stale = judge(3, &[(1, LIVE), (2, LIVE), (3, DEAD)], 30, false);
+        assert_eq!(stale.candidacy(&[3; 32]), Candidacy::Withdrawn);
 
-        let dropped = stale_marks(30, [Listed(LIVE), Listed(LIVE), Absent]);
-        assert_eq!(dropped, StaleMarks::Believed);
-        assert_eq!(Absent.candidacy(dropped), Candidacy::Withdrawn);
+        let dropped = judge(3, &[(1, LIVE), (2, LIVE)], 30, false);
+        assert_eq!(dropped.candidacy(&[3; 32]), Candidacy::Withdrawn);
+        assert_eq!(dropped.candidacy(&[1; 32]), Candidacy::Candidate);
     }
 
     #[test]
     fn an_api_stall_that_dropped_the_fleet_withdraws_no_exit() {
         // Past 690 s of stall every node has left the list: evidence about
         // the API, which must not wall a pinned client (2026-08-29).
-        let all_gone = stale_marks(30, [Absent, Absent, Absent]);
-        assert_eq!(all_gone, StaleMarks::Ignored);
-        assert_eq!(Absent.candidacy(all_gone), Candidacy::Unknown);
-        assert!(Absent.candidacy(all_gone).may_dial());
+        let all_gone = judge(3, &[], 30, false);
+        assert_eq!(all_gone.candidacy(&[1; 32]), Candidacy::Unknown);
+        assert!(all_gone.candidacy(&[1; 32]).may_dial());
 
+        let one_let_through = judge(3, &[(1, LIVE)], 30, false);
         assert_eq!(
-            stale_marks(30, [Listed(LIVE), Absent, Absent]),
-            StaleMarks::Ignored,
+            one_let_through.candidacy(&[2; 32]),
+            Candidacy::Unknown,
             "one exit let through a heartbeat path is not half the fleet"
         );
     }
 
     #[test]
-    fn a_decommissioned_exit_the_directory_still_names_is_not_dialled() {
-        // Evicted from the registry, the exit leaves the list at once; the
-        // directory names it until an operator republishes it.
-        let marks = stale_marks(30, [Listed(LIVE), Listed(LIVE), Listed(LIVE), Absent]);
+    fn an_evicted_exit_stays_withdrawn_while_the_api_is_blocked() {
+        // Evicted: the list dropped it at once, the directory still names it.
+        // Whoever blocks the API keeps the client on that list for an hour,
+        // and past its expiry: the absence does not age.
+        for (age, expired) in [
+            (30, false),
+            (3_600, false),
+            (u64::MAX, false),
+            (90_000, true),
+        ] {
+            let held = judge(4, &[(1, LIVE), (2, LIVE), (3, LIVE)], age, expired);
 
-        assert!(!Absent.candidacy(marks).may_dial());
+            assert!(
+                !held.candidacy(&[4; 32]).may_dial(),
+                "age {age}, expired {expired}"
+            );
+        }
     }
 
     #[test]
-    fn an_absence_read_before_the_api_went_unreachable_lapses_with_the_window() {
-        let marks = stale_marks(
+    fn a_stale_mark_lapses_with_the_window_and_an_absence_does_not() {
+        let held = judge(
+            4,
+            &[(1, LIVE), (2, LIVE), (3, DEAD)],
             STALE_MARK_MAX_AGE_SECS,
-            [Listed(LIVE), Listed(LIVE), Absent],
+            false,
         );
 
-        let absent = Absent.candidacy(marks);
-        assert_eq!(absent, Candidacy::Unknown);
-        assert!(absent.may_dial(), "a client with no session dials it again");
+        let marked = held.candidacy(&[3; 32]);
+        assert_eq!(marked, Candidacy::Unknown);
+        assert!(marked.may_dial(), "a client with no session dials it again");
         assert!(
-            !absent.serves_a_return(),
+            !marked.serves_a_return(),
             "a client on its fallback does not leave a working session for it"
         );
+        assert_eq!(held.candidacy(&[4; 32]), Candidacy::Withdrawn);
     }
 
     #[test]
@@ -444,6 +529,29 @@ mod tests {
             stale_marks(30, [Listed(LIVE), Absent, Absent]),
             StaleMarks::Ignored
         );
+    }
+
+    #[test]
+    fn a_node_named_twice_by_the_directory_is_counted_once() {
+        // One fresh, one absent named twice: counted twice, the absent one
+        // would turn half the fleet into a third.
+        let held = ListJudge::new([[1; 32], [2; 32], [2; 32]], [([1; 32], LIVE)], 30, false);
+
+        assert_eq!(held.candidacy(&[2; 32]), Candidacy::Withdrawn);
+    }
+
+    #[test]
+    fn a_key_the_directory_does_not_name_is_never_dialled() {
+        let held = judge(2, &[(1, LIVE), (2, LIVE), (9, LIVE)], 30, false);
+
+        assert_eq!(held.candidacy(&[9; 32]), Candidacy::Withdrawn);
+    }
+
+    #[test]
+    fn a_list_past_its_expiry_withdraws_nothing_it_lists() {
+        let held = judge(2, &[(1, LIVE), (2, DRAINED)], 90_000, true);
+
+        assert_eq!(held.candidacy(&[2; 32]), Candidacy::Candidate);
     }
 
     #[test]
