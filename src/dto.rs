@@ -1382,6 +1382,34 @@ pub struct ExitTelemetry {
     /// `None` from an exit binary that does not probe its resolver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_resolver_ok: Option<bool>,
+    /// Whether the exit can delete kernel flows as itself, at its last try.
+    /// Without it no released tunnel address is cleaned before another
+    /// session gets it, and the previous holder's flows can reach the next.
+    ///
+    /// `None` from an exit binary that predates the field, or that runs no
+    /// flow worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conntrack_available: Option<bool>,
+    /// Whether the exit's kernel-flow deletion worker runs.
+    ///
+    /// `None` from an exit binary that predates the field, or that runs no
+    /// flow worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_worker_alive: Option<bool>,
+    /// Kernel-flow deletions the exit abandoned since process start, after
+    /// their failed attempts or their wait.
+    ///
+    /// `None` from an exit binary that predates the field, or that runs no
+    /// flow worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_ends_abandoned_total: Option<u64>,
+    /// Released tunnel addresses the exit handed to a new session since
+    /// process start before their previous holder's flows were ended. A count
+    /// for the node, never an address.
+    ///
+    /// `None` from an exit binary that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_address_young_draws_total: Option<u64>,
     /// Resident set size of the exit process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_rss_bytes: Option<u64>,

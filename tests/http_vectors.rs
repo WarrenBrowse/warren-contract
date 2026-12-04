@@ -341,6 +341,10 @@ fn exit_telemetry_shape() {
         cpu_percent: Some(37.5),
         steal_percent: Some(0.5),
         dns_resolver_ok: Some(false),
+        conntrack_available: Some(false),
+        flow_worker_alive: Some(true),
+        flow_ends_abandoned_total: Some(3),
+        tunnel_address_young_draws_total: Some(9),
         mem_rss_bytes: Some(52_428_800),
         load1_milli: Some(410),
         nic_tx_bytes_total: Some(1_000),
@@ -405,6 +409,13 @@ fn exit_telemetry_shape() {
     // omitted field means an exit binary that does not probe, and the alert
     // must not read that as healthy or as broken.
     assert_eq!(v["dns_resolver_ok"], false);
+    // The flow worker's verdict and the address pool's count, node totals:
+    // a tool that cannot run is a false, never an omission, for the same
+    // reason as the resolver.
+    assert_eq!(v["conntrack_available"], false);
+    assert_eq!(v["flow_worker_alive"], true);
+    assert_eq!(v["flow_ends_abandoned_total"], 3);
+    assert_eq!(v["tunnel_address_young_draws_total"], 9);
     assert_eq!(
         v.get("drain_clients_remaining"),
         None,
@@ -427,6 +438,18 @@ fn exit_telemetry_shape() {
         None,
         "an exit binary predating the resolver probe omits it"
     );
+    for field in [
+        "conntrack_available",
+        "flow_worker_alive",
+        "flow_ends_abandoned_total",
+        "tunnel_address_young_draws_total",
+    ] {
+        assert_eq!(
+            v.get(field),
+            None,
+            "an exit binary predating the flow worker's verdict omits {field}"
+        );
+    }
     assert_eq!(
         v.get("admissions"),
         None,
