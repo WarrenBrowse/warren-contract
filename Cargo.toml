@@ -18,10 +18,10 @@ members = ["warren-discovery"]
 # a consumer's [patch] does not apply to path-sourced deps). Local dev and CI
 # override these with the sibling `../warrenguard` via the `[patch]` at the foot
 # of this file. Keep the rev in lockstep with `.warrenguard-version`.
-warrenguard-wire = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "32a037a707539513e8adec83e246d8192d504724" }
-warrenguard-multihop = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "32a037a707539513e8adec83e246d8192d504724" }
+warrenguard-wire = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "ac10681a95bd86e50b127e45dcf6989ee0faedd3" }
+warrenguard-multihop = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "ac10681a95bd86e50b127e45dcf6989ee0faedd3" }
 # Dev-only: anchors the entitlement envelope's token length on the engine's.
-warrenguard-token = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "32a037a707539513e8adec83e246d8192d504724" }
+warrenguard-token = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "ac10681a95bd86e50b127e45dcf6989ee0faedd3" }
 
 # Lints applied to every crate in the workspace via `[lints] workspace = true`.
 # Mirrors warren-sdk-rs / warren-core policy: zero unsafe, deny correctness,
