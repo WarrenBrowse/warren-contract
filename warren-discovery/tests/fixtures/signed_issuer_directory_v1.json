@@ -1,0 +1,8 @@
+{
+  "_comment": "Golden vector of the server-signed issuer directory envelope v1 (warren-discovery issuer_directory.rs). Synthetic seed and directory; the envelope is the exact JSON warren-api serves on the signed directory routes.",
+  "server_seed_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+  "path": "/v1/tokens/keys",
+  "directory": "{\"issuer_name\":\"warren\",\"token_type\":2,\"epoch_secs\":3600,\"context_label\":\"warren-token/v1\",\"quota_per_epoch\":64,\"prefetch_epochs\":2,\"keys\":[{\"epoch\":472222,\"token_key_id\":\"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\",\"spki_b64\":\"c3ludGhldGljLXNwa2k\",\"not_before\":1700000000,\"not_after\":1700003600}]}",
+  "signed_at": 1700000000,
+  "envelope": "{\"version\":1,\"path\":\"/v1/tokens/keys\",\"directory\":\"{\\\"issuer_name\\\":\\\"warren\\\",\\\"token_type\\\":2,\\\"epoch_secs\\\":3600,\\\"context_label\\\":\\\"warren-token/v1\\\",\\\"quota_per_epoch\\\":64,\\\"prefetch_epochs\\\":2,\\\"keys\\\":[{\\\"epoch\\\":472222,\\\"token_key_id\\\":\\\"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\\\",\\\"spki_b64\\\":\\\"c3ludGhldGljLXNwa2k\\\",\\\"not_before\\\":1700000000,\\\"not_after\\\":1700003600}]}\",\"signed_at\":1700000000,\"expires_at\":1700000900,\"server_pubkey_hex\":\"2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12\",\"signature_hex\":\"1027182ee13bb404b0dfe8260f94f4a47766b3440e051b972c70cb871d97b358ca7ce92ccb785050294e040871fbf589680f88f0ab9a909b5814e096ab3f5603\"}"
+}

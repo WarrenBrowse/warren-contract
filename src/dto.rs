@@ -1410,6 +1410,40 @@ pub struct ExitTelemetry {
     /// `None` from an exit binary that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_address_young_draws_total: Option<u64>,
+    /// Seconds since the exit last applied a revocation list, by its own
+    /// clock. An exit that cannot apply the list (a wrong pin, a clock out of
+    /// the window, a fetch failing while the heartbeat succeeds) keeps the
+    /// last one and says so only here.
+    ///
+    /// `None` from an exit binary that predates the field, or that holds no
+    /// list yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crl_age_secs: Option<u64>,
+    /// Seconds since the exit last reached the API for its subscriber
+    /// allowlist, by its own clock.
+    ///
+    /// `None` from an exit binary that predates the field, or that has not
+    /// fetched the allowlist yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowlist_age_secs: Option<u64>,
+    /// Whether the exit's end-to-end IPv6 egress check holds: `false` once
+    /// several consecutive checks failed, `true` again at the first success.
+    /// A route lookup at start cannot see an IPv6 path lost later, and an exit
+    /// that keeps granting in-tunnel IPv6 without it blackholes every client
+    /// IPv6 packet.
+    ///
+    /// `None` from an exit binary that does not run the check, or that serves
+    /// no IPv6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_egress_ok: Option<bool>,
+    /// Port-forward snapshot pushes that failed in a row since the last one
+    /// that landed. While it grows, admin and abuse revocations of forwarded
+    /// ports stop reaching the exit.
+    ///
+    /// `None` from an exit binary that predates the field, or that runs no
+    /// port forwarding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_forward_sync_failures: Option<u32>,
     /// Resident set size of the exit process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_rss_bytes: Option<u64>,

@@ -21,6 +21,7 @@ mod announcements;
 mod candidacy;
 mod envelope;
 mod forum_digest;
+mod issuer_directory;
 mod json_io;
 mod multihop_directory;
 mod notices;
@@ -49,6 +50,13 @@ pub use forum_digest::{
     FORUM_DIGEST_VERSION, ForumDigestError, SignedForumDigest, UNREAD_SATURATED,
     VerifiedForumDigest, pack_unread_counts, sign_forum_digest, verify_forum_digest,
     verify_forum_digest_any,
+};
+pub use issuer_directory::{
+    BROWSER_PROXY_DIRECTORY_PATH, BROWSER_PROXY_DIRECTORY_SIGNED_PATH,
+    ISSUER_DIRECTORY_MAX_CLOCK_AHEAD_SECS, ISSUER_DIRECTORY_TTL_SECS, ISSUER_DIRECTORY_VERSION,
+    IssuerDirectoryError, PORT_ENTITLEMENT_DIRECTORY_PATH, PORT_ENTITLEMENT_DIRECTORY_SIGNED_PATH,
+    SESSION_TOKEN_DIRECTORY_PATH, SESSION_TOKEN_DIRECTORY_SIGNED_PATH, SignedIssuerDirectory,
+    VerifiedIssuerDirectory, sign_issuer_directory, verify_signed_issuer_directory,
 };
 pub use json_io::JsonError;
 pub use multihop_directory::{

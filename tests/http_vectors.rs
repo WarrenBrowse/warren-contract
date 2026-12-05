@@ -345,6 +345,10 @@ fn exit_telemetry_shape() {
         flow_worker_alive: Some(true),
         flow_ends_abandoned_total: Some(3),
         tunnel_address_young_draws_total: Some(9),
+        crl_age_secs: Some(120),
+        allowlist_age_secs: Some(30),
+        ipv6_egress_ok: Some(false),
+        port_forward_sync_failures: Some(4),
         mem_rss_bytes: Some(52_428_800),
         load1_milli: Some(410),
         nic_tx_bytes_total: Some(1_000),
@@ -416,6 +420,16 @@ fn exit_telemetry_shape() {
     assert_eq!(v["flow_worker_alive"], true);
     assert_eq!(v["flow_ends_abandoned_total"], 3);
     assert_eq!(v["tunnel_address_young_draws_total"], 9);
+    // How old the revocation list and the allowlist the exit enforces are,
+    // in seconds since each was last applied: an exit that stopped applying
+    // either one says so only here.
+    assert_eq!(v["crl_age_secs"], 120);
+    assert_eq!(v["allowlist_age_secs"], 30);
+    // A lost IPv6 egress is a false, never an omission (same reason as the
+    // resolver): an omitted field means an exit that does not probe.
+    assert_eq!(v["ipv6_egress_ok"], false);
+    // Consecutive failed port-forward pushes since the last one that landed.
+    assert_eq!(v["port_forward_sync_failures"], 4);
     assert_eq!(
         v.get("drain_clients_remaining"),
         None,
@@ -443,11 +457,15 @@ fn exit_telemetry_shape() {
         "flow_worker_alive",
         "flow_ends_abandoned_total",
         "tunnel_address_young_draws_total",
+        "crl_age_secs",
+        "allowlist_age_secs",
+        "ipv6_egress_ok",
+        "port_forward_sync_failures",
     ] {
         assert_eq!(
             v.get(field),
             None,
-            "an exit binary predating the flow worker's verdict omits {field}"
+            "an exit binary predating {field} omits it, so the wire is unchanged for old nodes"
         );
     }
     assert_eq!(
