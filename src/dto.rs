@@ -1167,7 +1167,7 @@ pub struct RegisterEndpoint {
 }
 
 /// `POST /v1/exits/register` body (consumed by warren-exit).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RegisterExitRequest {
     /// Addresses the exit uses (1..N). Family is explicit, egress is
     /// per-endpoint, and ports/transports live in each endpoint's
@@ -1333,6 +1333,43 @@ pub struct RegisterExitRequest {
     /// releases nothing.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub instance_id: u64,
+}
+
+impl fmt::Debug for RegisterExitRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegisterExitRequest")
+            .field("endpoints", &self.endpoints)
+            .field("country", &self.country)
+            .field("city", &self.city)
+            .field("weight", &self.weight)
+            .field("active", &self.active)
+            .field("exit_id", &self.exit_id)
+            .field(
+                "exit_x25519_multihop_pubkey_hex",
+                &self.exit_x25519_multihop_pubkey_hex,
+            )
+            .field("exit_mlkem768_pubkey_hex", &self.exit_mlkem768_pubkey_hex)
+            .field("version", &self.version)
+            .field("active_sessions", &self.active_sessions)
+            .field("cover_domain", &self.cover_domain)
+            .field("update_status", &self.update_status)
+            .field("telemetry", &self.telemetry)
+            .field("hwqual", &self.hwqual)
+            .field("edge_cert_sha256_hex", &self.edge_cert_sha256_hex)
+            .field("port_forward", &self.port_forward)
+            .field("tcp_fallback", &self.tcp_fallback)
+            .field("route_admission", &self.route_admission)
+            .field("provider_code", &self.provider_code)
+            .field("provider", &self.provider)
+            .field("virt_code", &self.virt_code)
+            .field("virt", &self.virt)
+            .field("city_code", &self.city_code)
+            .field("node_index", &self.node_index)
+            // The id carries the second the process started: only whether
+            // one is set.
+            .field("has_instance_id", &(self.instance_id != 0))
+            .finish()
+    }
 }
 
 /// Telemetry block of the exit heartbeat (doc 52 §4). Datapath and QUIC
@@ -1724,13 +1761,18 @@ pub struct RegisterExitResponse {
     /// so the response of an API with the switch off is unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub epoch_lease_enforce: bool,
-    /// The API releases, at the first request of a new
-    /// [`RegisterExitRequest::instance_id`] of this exit, the token-serial
-    /// and port-entitlement leases of its earlier instances, and refuses a
-    /// late open or renewal from one of them. An exit that reads `true` on
-    /// its latest answer may stop without handing those leases back first:
-    /// its successor's first request frees them. Omitted when `false`, so
-    /// an API without the release answers as before.
+    /// The API releases, at the first request of a
+    /// [`RegisterExitRequest::instance_id`] of this exit that started later
+    /// than the registering one, the token-serial, port-entitlement and
+    /// route leases of the registering process, retires it, and refuses
+    /// its later opens, renewals and spends (`instance_retired`). Said only
+    /// to the exit's current process; a process the API serves behind,
+    /// ahead or throttled, or already retired, reads `false` (warren-core
+    /// doc 107 section 23.17). An exit that reads `true` on its latest
+    /// answer may stop without handing those leases back first: its
+    /// successor's first request frees them. Wallet leases are never
+    /// released this way. Omitted when `false`, so an API without the
+    /// release answers as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub releases_earlier_instances: bool,
 }
@@ -2499,7 +2541,7 @@ pub struct ExitPortForwardMetrics {
 /// request like any other Ed25519 endpoint (X-Warren-PubKey carries the
 /// exit identity); the API uses the signing pubkey to scope the mirror
 /// to that exit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitPortForwardSyncRequest {
     /// Random nonce identifying the exit *process instance*. Drawn
     /// once at process start and constant for the lifetime of that
@@ -2536,6 +2578,21 @@ pub struct ExitPortForwardSyncRequest {
     /// exit pushes the bytes it always pushed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub abuse_acks: Vec<PortForwardAbuseAck>,
+}
+
+impl fmt::Debug for ExitPortForwardSyncRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExitPortForwardSyncRequest")
+            // The id carries the second the process started (it is the
+            // registration's `instance_id`): only whether one is set.
+            .field("has_instance_id", &(self.instance_id != 0))
+            .field("generation", &self.generation)
+            .field("captured_at_unix_secs", &self.captured_at_unix_secs)
+            .field("allocations", &self.allocations)
+            .field("metrics", &self.metrics)
+            .field("abuse_acks", &self.abuse_acks)
+            .finish()
+    }
 }
 
 /// Response body of `POST /v1/exits/port-forward/sync`. Carries the
@@ -4202,6 +4259,10 @@ pub enum PortEntitlementRejectReason {
     /// [`PortEntitlementSpendRequest::instance_id`] is ever told this; it
     /// removes the forward rather than keep serving it.
     InstanceRetired,
+    /// Forward compatibility: a reason this build does not know. The exit
+    /// reads it as a refusal.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `POST /v1/port-entitlements/release` request body (exit -> API).
@@ -4209,7 +4270,7 @@ pub enum PortEntitlementRejectReason {
 /// Returns a spent entitlement to the subscriber's budget once the mapping it
 /// bought is gone, so moving a port costs nothing. The exit derives the
 /// serial offline from the credential it admitted.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PortEntitlementReleaseRequest {
     /// Entitlement serial being released (32 bytes, 64 lowercase hex).
     pub serial_hex: String,
@@ -4224,11 +4285,21 @@ pub struct PortEntitlementReleaseRequest {
     pub instance_id: u64,
 }
 
+impl fmt::Debug for PortEntitlementReleaseRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortEntitlementReleaseRequest")
+            .field("serial_hex", &self.serial_hex)
+            .field("exit_id", &self.exit_id)
+            .field("has_instance_id", &(self.instance_id != 0))
+            .finish()
+    }
+}
+
 /// `POST /v1/session/close` request body (graceful disconnect reported
 /// by the exit). Dual-shape like [`SessionOpenRequest`]: legacy closes
 /// by `(pubkey_ss58, device_id_hex)`, v2 closes by `(serial_hex,
 /// exit_id)` (the lease slot the open was recorded under).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SessionCloseRequest {
     /// CLIENT wallet SS58 pubkey whose lease is released. Legacy shape
     /// only.
@@ -4256,6 +4327,18 @@ pub struct SessionCloseRequest {
     /// field, and on the legacy shape, closes as before.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub instance_id: u64,
+}
+
+impl fmt::Debug for SessionCloseRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionCloseRequest")
+            .field("pubkey_ss58", &self.pubkey_ss58)
+            .field("device_id_hex", &self.device_id_hex)
+            .field("serial_hex", &self.serial_hex)
+            .field("exit_id", &self.exit_id)
+            .field("has_instance_id", &(self.instance_id != 0))
+            .finish()
+    }
 }
 
 // ---- Route admission by anchor (warren-core doc 107 section 8.2) ----
@@ -6652,6 +6735,61 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&req).expect("serialize"))
                 .expect("deserialize");
         assert_eq!(parsed.serial_hex, req.serial_hex);
+    }
+
+    #[test]
+    fn requests_carrying_an_instance_id_debug_only_whether_one_is_set() {
+        // The id carries the second its process started: a Debug line
+        // must not print it, on any request that carries it.
+        let id = exit_instance_id(1_796_515_200, 0x5eed_c0de);
+        let register: RegisterExitRequest = serde_json::from_value(serde_json::json!({
+            "endpoints": [],
+            "country": "FR",
+            "city": "Paris",
+            "weight": 100,
+            "instance_id": id,
+        }))
+        .expect("deserialize");
+        let close = SessionCloseRequest {
+            pubkey_ss58: None,
+            device_id_hex: None,
+            serial_hex: Some("ab".repeat(32)),
+            exit_id: None,
+            instance_id: id,
+        };
+        let release = PortEntitlementReleaseRequest {
+            serial_hex: "cd".repeat(32),
+            exit_id: "exit-sg-sin1".to_owned(),
+            instance_id: id,
+        };
+        let sync = ExitPortForwardSyncRequest {
+            instance_id: id,
+            generation: 7,
+            captured_at_unix_secs: 1_796_515_260,
+            allocations: Vec::new(),
+            metrics: None,
+            abuse_acks: Vec::new(),
+        };
+        let rendered = [
+            format!("{register:?}"),
+            format!("{close:?}"),
+            format!("{release:?}"),
+            format!("{sync:?}"),
+        ];
+        for debug in &rendered {
+            assert!(
+                !debug.contains(&id.to_string()) && !debug.contains(&format!("{id:x}")),
+                "the instance id leaked into Debug: {debug}"
+            );
+            assert!(
+                debug.contains("has_instance_id: true"),
+                "Debug must still say an id is set: {debug}"
+            );
+        }
+        assert!(
+            rendered[0].contains("Paris") && rendered[2].contains("exit-sg-sin1"),
+            "context must survive"
+        );
     }
 
     #[test]

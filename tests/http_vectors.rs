@@ -1447,6 +1447,19 @@ fn unknown_route_anchor_status_and_reason_decode_as_unknown() {
 }
 
 #[test]
+fn an_unknown_entitlement_refusal_decodes_as_unknown() {
+    // The exit parses the spend answer: a reason a later API adds must
+    // read as a refusal, never fail the whole decode.
+    let resp: PortEntitlementSpendResponse = serde_json::from_value(serde_json::json!({
+        "granted": false,
+        "reason": "a_later_reason",
+    }))
+    .expect("a later server's refusal must not fail the exit's decode");
+    assert!(!resp.granted);
+    assert_eq!(resp.reason, Some(PortEntitlementRejectReason::Unknown));
+}
+
+#[test]
 fn session_route_open_request_shape() {
     let blob = SealedToApiBlob::from_bytes([0x44; SEALED_TO_API_LEN]);
     let req = SessionRouteOpenRequest {
