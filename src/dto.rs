@@ -1318,6 +1318,18 @@ pub struct RegisterExitRequest {
     /// Per-location index of this node, one digit in the name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_index: Option<u32>,
+    /// Random identifier of the exit PROCESS, drawn once at its start and
+    /// constant for its life: the same value as
+    /// [`ExitPortForwardSyncRequest::instance_id`] and as the `instance_id`
+    /// of every [`SessionOpenRequest`] and [`PortEntitlementSpendRequest`]
+    /// the process sends. An API that knows it (it answers
+    /// [`RegisterExitResponse::releases_earlier_instances`]) releases, when
+    /// it first sees a new instance of an exit, every token-serial and
+    /// port-entitlement lease that exit's earlier instances still hold: a
+    /// process that starts holds no session. 0 (an exit that predates the
+    /// field, which omits it) releases nothing.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub instance_id: u64,
 }
 
 /// Telemetry block of the exit heartbeat (doc 52 §4). Datapath and QUIC
@@ -1709,6 +1721,15 @@ pub struct RegisterExitResponse {
     /// so the response of an API with the switch off is unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub epoch_lease_enforce: bool,
+    /// The API releases, at the first request of a new
+    /// [`RegisterExitRequest::instance_id`] of this exit, the token-serial
+    /// and port-entitlement leases of its earlier instances, and refuses a
+    /// late open or renewal from one of them. An exit that reads `true` on
+    /// its latest answer may stop without handing those leases back first:
+    /// its successor's first request frees them. Omitted when `false`, so
+    /// an API without the release answers as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub releases_earlier_instances: bool,
 }
 
 /// Where an exit's update agent stands, reported on each heartbeat.
@@ -3374,6 +3395,12 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// `skip_serializing_if` for an exit process instance id: 0 is the absent
+/// value an exit that predates the field reads as.
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// 422 body for `POST /v1/admin/withdrawals/{id}/refund` when the request
 /// was filed outside the 14-day withdrawal window (plus grace) and no
 /// override was supplied. Machine-read by warren-admin to offer the
@@ -4009,6 +4036,12 @@ pub struct SessionOpenRequest {
     /// no pad, doc 64). Presence selects the v2 shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_b64: Option<String>,
+    /// The serving exit process, [`RegisterExitRequest::instance_id`]. v2
+    /// shape: the lease is recorded under it, so a release of the exit's
+    /// earlier instances never touches it. 0 (omitted) from an exit that
+    /// predates the field, and on the legacy shape.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub instance_id: u64,
 }
 
 impl fmt::Debug for SessionOpenRequest {
@@ -4024,6 +4057,7 @@ impl fmt::Debug for SessionOpenRequest {
                 // logs. Presence is safe (it selects the v2 shape).
                 &self.token_b64.as_deref().map(|_| "<redacted>"),
             )
+            .field("instance_id", &self.instance_id)
             .finish()
     }
 }
@@ -4086,6 +4120,11 @@ pub struct PortEntitlementSpendRequest {
     /// Exit spending it, for diagnostics and for the release path. An
     /// operator label like `exit-sg-sin1`.
     pub exit_id: String,
+    /// The spending exit process, [`RegisterExitRequest::instance_id`]: the
+    /// spend is recorded under it, as a session lease is. 0 (omitted) from
+    /// an exit that predates the field.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub instance_id: u64,
 }
 
 impl fmt::Debug for PortEntitlementSpendRequest {
@@ -4096,6 +4135,7 @@ impl fmt::Debug for PortEntitlementSpendRequest {
             // reads it.
             .field("token_b64", &"<redacted>")
             .field("exit_id", &self.exit_id)
+            .field("instance_id", &self.instance_id)
             .finish()
     }
 }
@@ -4137,6 +4177,13 @@ pub struct PortEntitlementReleaseRequest {
     pub serial_hex: String,
     /// Exit releasing it, matching the spend.
     pub exit_id: String,
+    /// The releasing exit process, [`RegisterExitRequest::instance_id`]: a
+    /// release reaches only a spend that process recorded, so a release an
+    /// earlier process sent before it died never frees what its successor
+    /// spent since. 0 (omitted) from an exit that predates the field, whose
+    /// release is not bound to a process.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub instance_id: u64,
 }
 
 /// `POST /v1/session/close` request body (graceful disconnect reported
@@ -4164,6 +4211,13 @@ pub struct SessionCloseRequest {
     /// 8.6); kept for servers that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_id: Option<String>,
+    /// The closing exit process, [`RegisterExitRequest::instance_id`]. v2
+    /// shape: the close reaches only a lease that process holds, so a close
+    /// an earlier process sent before it died never ends the lease its
+    /// successor opened since. 0 (omitted) from an exit that predates the
+    /// field, and on the legacy shape, closes as before.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub instance_id: u64,
 }
 
 // ---- Route admission by anchor (warren-core doc 107 section 8.2) ----
@@ -5755,6 +5809,7 @@ mod tests {
             virt: None,
             city_code: None,
             node_index: None,
+            instance_id: 0,
         };
         let json = serde_json::to_string(&req).unwrap();
         let parsed: RegisterExitRequest = serde_json::from_str(&json).unwrap();
@@ -5807,6 +5862,7 @@ mod tests {
             virt: None,
             city_code: None,
             node_index: None,
+            instance_id: 0,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -5859,6 +5915,7 @@ mod tests {
             virt: None,
             city_code: None,
             node_index: None,
+            instance_id: 0,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -5905,6 +5962,7 @@ mod tests {
             virt: None,
             city_code: None,
             node_index: None,
+            instance_id: 0,
         };
         let json = serde_json::to_string(&req).unwrap();
         let parsed: RegisterExitRequest = serde_json::from_str(&json).unwrap();
@@ -5955,6 +6013,7 @@ mod tests {
             virt: None,
             city_code: None,
             node_index: None,
+            instance_id: 0,
         };
         let json = serde_json::to_string(&req).unwrap();
         let parsed: RegisterExitRequest = serde_json::from_str(&json).unwrap();
@@ -6014,6 +6073,7 @@ mod tests {
             virt: None,
             city_code: None,
             node_index: None,
+            instance_id: 0,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -6077,6 +6137,7 @@ mod tests {
             virt: None,
             city_code: None,
             node_index: None,
+            instance_id: 0,
         };
         let json = serde_json::to_string(&req).unwrap();
         let parsed: RegisterExitRequest = serde_json::from_str(&json).unwrap();
@@ -6472,6 +6533,7 @@ mod tests {
         let req = PortEntitlementSpendRequest {
             token_b64: "c3VwZXItc2VjcmV0".to_owned(),
             exit_id: "exit-sg-sin1".to_owned(),
+            instance_id: 0,
         };
 
         let rendered = format!("{req:?}");
@@ -6488,6 +6550,7 @@ mod tests {
         let req = PortEntitlementSpendRequest {
             token_b64: "dG9rZW4".to_owned(),
             exit_id: "exit-sg-sin1".to_owned(),
+            instance_id: 0,
         };
         let parsed: PortEntitlementSpendRequest =
             serde_json::from_str(&serde_json::to_string(&req).expect("serialize"))
@@ -6527,6 +6590,7 @@ mod tests {
         let req = PortEntitlementReleaseRequest {
             serial_hex: "ab".repeat(32),
             exit_id: "exit-sg-sin1".to_owned(),
+            instance_id: 0,
         };
         let parsed: PortEntitlementReleaseRequest =
             serde_json::from_str(&serde_json::to_string(&req).expect("serialize"))
@@ -6542,6 +6606,7 @@ mod tests {
             exit_id: "exit-fr-1".to_owned(),
             max_devices: None,
             token_b64: Some("c3BlbmRhYmxlLXRva2VuLWJ5dGVz".to_owned()),
+            instance_id: 0,
         };
         let debug = format!("{req:?}");
         assert!(

@@ -195,6 +195,7 @@ fn register_exit_response_update_directive_shape() {
         drain: None,
         update: Some(manifest),
         epoch_lease_enforce: false,
+        releases_earlier_instances: false,
     };
     let v = json(&resp);
     assert_eq!(v["update"]["release_version"], "v0.7.0-3-gabc1234");
@@ -226,6 +227,98 @@ fn register_exit_response_epoch_lease_enforce_shape() {
     let legacy: RegisterExitResponse =
         serde_json::from_value(serde_json::json!({})).expect("an API that predates the flag");
     assert!(!legacy.epoch_lease_enforce);
+}
+
+#[test]
+fn register_exit_response_releases_earlier_instances_shape() {
+    // The exit stops handing its leases back only on an API that says it
+    // releases them: an API that predates the field answers `{}`, which must
+    // read as `false`, and an API without the release keeps answering `{}`.
+    let off = RegisterExitResponse::default();
+    assert_eq!(json(&off), serde_json::json!({}));
+    let on = RegisterExitResponse {
+        releases_earlier_instances: true,
+        ..RegisterExitResponse::default()
+    };
+    assert_eq!(
+        json(&on),
+        serde_json::json!({ "releases_earlier_instances": true })
+    );
+    roundtrips(&on);
+    let legacy: RegisterExitResponse =
+        serde_json::from_value(serde_json::json!({ "epoch_lease_enforce": true }))
+            .expect("an API that predates the field");
+    assert!(
+        !legacy.releases_earlier_instances,
+        "an API that does not say it releases must keep the exit's hand-back"
+    );
+}
+
+#[test]
+fn register_exit_request_instance_id_shape() {
+    // 0 is the value of an exit that predates the field: it stays off the
+    // wire, so such a heartbeat is byte-identical, and an absent field reads
+    // as 0, which releases nothing.
+    let body = serde_json::json!({
+        "endpoints": [{"addr": "198.51.100.1", "family": "ipv4"}],
+        "country": "FR",
+        "city": "Paris",
+        "weight": 100,
+    });
+    let legacy: RegisterExitRequest =
+        serde_json::from_value(body.clone()).expect("a heartbeat without instance_id");
+    assert_eq!(legacy.instance_id, 0);
+    assert!(json(&legacy).get("instance_id").is_none());
+
+    let mut with = body;
+    with["instance_id"] = serde_json::json!(0xDEAD_BEEF_CAFE_F00D_u64);
+    let current: RegisterExitRequest =
+        serde_json::from_value(with).expect("a heartbeat with instance_id");
+    assert_eq!(current.instance_id, 0xDEAD_BEEF_CAFE_F00D);
+    assert_eq!(
+        json(&current)["instance_id"],
+        serde_json::json!(0xDEAD_BEEF_CAFE_F00D_u64),
+        "a u64 above 2^53 must survive as a JSON number"
+    );
+    roundtrips(&current);
+}
+
+#[test]
+fn session_open_and_spend_carry_the_instance_id_and_omit_zero() {
+    let open = SessionOpenRequest {
+        pubkey_ss58: None,
+        device_id_hex: None,
+        exit_id: "ab".repeat(32),
+        max_devices: None,
+        token_b64: Some("dG9rZW4".to_owned()),
+        instance_id: 7,
+    };
+    assert_eq!(
+        json(&open),
+        serde_json::json!({ "exit_id": "ab".repeat(32), "token_b64": "dG9rZW4", "instance_id": 7 }),
+    );
+    roundtrips(&open);
+    let legacy: SessionOpenRequest =
+        serde_json::from_value(serde_json::json!({ "token_b64": "dG9rZW4" }))
+            .expect("an open without instance_id");
+    assert_eq!(legacy.instance_id, 0);
+
+    let spend = PortEntitlementSpendRequest {
+        token_b64: "dG9rZW4".to_owned(),
+        exit_id: "exit-sg-sin1".to_owned(),
+        instance_id: 0,
+    };
+    assert_eq!(
+        json(&spend),
+        serde_json::json!({ "token_b64": "dG9rZW4", "exit_id": "exit-sg-sin1" }),
+        "instance 0 stays off the wire"
+    );
+    let spend = PortEntitlementSpendRequest {
+        instance_id: 9,
+        ..spend
+    };
+    assert_eq!(json(&spend)["instance_id"], serde_json::json!(9));
+    roundtrips(&spend);
 }
 
 #[test]
@@ -972,6 +1065,7 @@ fn session_open_request_omits_absent_max_devices() {
         exit_id: "exit-fr-1".to_owned(),
         max_devices: None,
         token_b64: None,
+        instance_id: 0,
     };
     assert_eq!(
         json(&req),
@@ -995,6 +1089,7 @@ fn session_open_request_carries_max_devices_when_present() {
         exit_id: "exit-fr-1".to_owned(),
         max_devices: Some(3),
         token_b64: None,
+        instance_id: 0,
     };
     assert_eq!(
         json(&req),
@@ -1034,6 +1129,7 @@ fn session_open_request_keeps_sending_exit_id_for_older_servers() {
         exit_id: "ab".repeat(32),
         max_devices: None,
         token_b64: Some("dG9rZW4".to_owned()),
+        instance_id: 0,
     };
     assert_eq!(
         json(&req),
@@ -1905,4 +2001,39 @@ fn a_revoked_or_unregistered_device_is_refused_by_name() {
     );
     roundtrips(&IssuanceRefusal::DeviceRevoked { revocation: None });
     roundtrips(&IssuanceRefusal::DeviceUnregistered);
+}
+
+#[test]
+fn session_close_and_entitlement_release_carry_the_instance_id_and_omit_zero() {
+    let close = SessionCloseRequest {
+        pubkey_ss58: None,
+        device_id_hex: None,
+        serial_hex: Some("ab".repeat(32)),
+        exit_id: None,
+        instance_id: 0,
+    };
+    assert_eq!(
+        json(&close),
+        serde_json::json!({ "serial_hex": "ab".repeat(32) }),
+        "instance 0 stays off the wire"
+    );
+    let close = SessionCloseRequest {
+        instance_id: 5,
+        ..close
+    };
+    assert_eq!(json(&close)["instance_id"], serde_json::json!(5));
+    roundtrips(&close);
+
+    let release = PortEntitlementReleaseRequest {
+        serial_hex: "cd".repeat(32),
+        exit_id: "exit-sg-sin1".to_owned(),
+        instance_id: 6,
+    };
+    assert_eq!(json(&release)["instance_id"], serde_json::json!(6));
+    roundtrips(&release);
+    let legacy: PortEntitlementReleaseRequest = serde_json::from_value(
+        serde_json::json!({ "serial_hex": "cd".repeat(32), "exit_id": "exit-sg-sin1" }),
+    )
+    .expect("a release without instance_id");
+    assert_eq!(legacy.instance_id, 0);
 }
