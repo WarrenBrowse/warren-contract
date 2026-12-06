@@ -1318,16 +1318,19 @@ pub struct RegisterExitRequest {
     /// Per-location index of this node, one digit in the name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_index: Option<u32>,
-    /// Random identifier of the exit PROCESS, drawn once at its start and
-    /// constant for its life: the same value as
+    /// Identifier of the exit PROCESS, drawn once at its start and constant
+    /// for its life ([`exit_instance_id`]: the unix second it started in the
+    /// high 32 bits, random bits below, so two processes of one exit are
+    /// ordered by their start): the same value as
     /// [`ExitPortForwardSyncRequest::instance_id`] and as the `instance_id`
     /// of every [`SessionOpenRequest`] and [`PortEntitlementSpendRequest`]
     /// the process sends. An API that knows it (it answers
     /// [`RegisterExitResponse::releases_earlier_instances`]) releases, when
-    /// it first sees a new instance of an exit, every token-serial and
-    /// port-entitlement lease that exit's earlier instances still hold: a
-    /// process that starts holds no session. 0 (an exit that predates the
-    /// field, which omits it) releases nothing.
+    /// it first sees an instance of an exit that started later than the
+    /// current one, every token-serial, port-entitlement and route lease
+    /// that exit's earlier instances still hold: a process that starts holds
+    /// no session. 0 (an exit that predates the field, which omits it)
+    /// releases nothing.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub instance_id: u64,
 }
@@ -3401,6 +3404,30 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+/// Random bits below the start second in an exit process instance id
+/// ([`exit_instance_id`]): two processes started in the same second are
+/// still two instances.
+pub const EXIT_INSTANCE_RANDOM_BITS: u32 = 32;
+
+/// The instance id of an exit process that started at unix second
+/// `started_at`, with `random` drawn once at its start: the start in the
+/// high 32 bits (saturating, so a clock past 2106 reads as the last second
+/// the field holds), the random bits below. A later start always gives a
+/// larger id, which is how warren-api orders two processes of one exit
+/// (warren-core doc 107 section 23.17). The caller redraws `random` when
+/// the result is 0, the value of an exit that predates the field.
+#[must_use]
+pub fn exit_instance_id(started_at: u64, random: u32) -> u64 {
+    let start = u64::from(u32::try_from(started_at).unwrap_or(u32::MAX));
+    (start << EXIT_INSTANCE_RANDOM_BITS) | u64::from(random)
+}
+
+/// The unix second the exit process `id` started at ([`exit_instance_id`]).
+#[must_use]
+pub fn exit_instance_started_at(id: u64) -> u64 {
+    id >> EXIT_INSTANCE_RANDOM_BITS
+}
+
 /// 422 body for `POST /v1/admin/withdrawals/{id}/refund` when the request
 /// was filed outside the 14-day withdrawal window (plus grace) and no
 /// override was supplied. Machine-read by warren-admin to offer the
@@ -4057,7 +4084,7 @@ impl fmt::Debug for SessionOpenRequest {
                 // logs. Presence is safe (it selects the v2 shape).
                 &self.token_b64.as_deref().map(|_| "<redacted>"),
             )
-            .field("instance_id", &self.instance_id)
+            .field("has_instance_id", &(self.instance_id != 0))
             .finish()
     }
 }
@@ -4083,6 +4110,12 @@ pub enum SessionRejectReason {
     /// Legacy shape: the server no longer admits wallet-signed sessions for
     /// this account. The exit refuses the session like a device limit.
     WalletSessionsRetired,
+    /// v2: the calling exit process was replaced by a later process of the
+    /// same exit (warren-core doc 107 section 23.17), which released this
+    /// process's leases. Only an exit that sends
+    /// [`SessionOpenRequest::instance_id`] is ever told this; it ends the
+    /// session rather than keep serving a serial the API freed.
+    InstanceRetired,
     /// Forward compatibility: a reason this build does not know.
     #[serde(other)]
     Unknown,
@@ -4135,7 +4168,7 @@ impl fmt::Debug for PortEntitlementSpendRequest {
             // reads it.
             .field("token_b64", &"<redacted>")
             .field("exit_id", &self.exit_id)
-            .field("instance_id", &self.instance_id)
+            .field("has_instance_id", &(self.instance_id != 0))
             .finish()
     }
 }
@@ -4164,6 +4197,11 @@ pub enum PortEntitlementRejectReason {
     WrongEpoch,
     /// Does not verify at all: not issued by this API, or malformed.
     NotIssued,
+    /// The spending exit process was replaced by a later process of the same
+    /// exit (warren-core doc 107 section 23.17). Only an exit that sends
+    /// [`PortEntitlementSpendRequest::instance_id`] is ever told this; it
+    /// removes the forward rather than keep serving it.
+    InstanceRetired,
 }
 
 /// `POST /v1/port-entitlements/release` request body (exit -> API).
@@ -4369,12 +4407,19 @@ pub struct SessionRouteOpenRequest {
     /// bound to the route exit's id. The body names no exit: the API
     /// rebuilds the associated data from the caller's registry record.
     pub locator_b64: SealedToApiBlob,
+    /// The serving exit process, [`RegisterExitRequest::instance_id`]: the
+    /// route lease is recorded under it, so a release of the exit's earlier
+    /// instances never touches it. 0 (omitted) from an exit that predates
+    /// the field.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub instance_id: u64,
 }
 
 impl fmt::Debug for SessionRouteOpenRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionRouteOpenRequest")
             .field("locator_b64", &self.locator_b64)
+            .field("has_instance_id", &(self.instance_id != 0))
             .finish()
     }
 }
@@ -4393,6 +4438,9 @@ pub enum RouteOpenRefusal {
     RouteLimit,
     /// The locator does not open for the caller's exit id.
     InvalidLocator,
+    /// The calling exit process was replaced by a later process of the same
+    /// exit (warren-core doc 107 section 23.17).
+    InstanceRetired,
     /// Forward compatibility: a reason this build does not know.
     #[serde(other)]
     Unknown,
@@ -4489,12 +4537,20 @@ impl fmt::Debug for SessionRouteRenewResponse {
 pub struct SessionRouteCloseRequest {
     /// Route serials to release (64 lowercase hex each).
     pub route_serials_hex: Vec<String>,
+    /// The closing exit process, [`RegisterExitRequest::instance_id`]: the
+    /// close reaches only a route lease that process holds, so a close an
+    /// earlier process sent before it died never ends the route its
+    /// successor reopened since. 0 (omitted) from an exit that predates the
+    /// field, closes as before.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub instance_id: u64,
 }
 
 impl fmt::Debug for SessionRouteCloseRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionRouteCloseRequest")
             .field("route_serials", &self.route_serials_hex.len())
+            .field("has_instance_id", &(self.instance_id != 0))
             .finish()
     }
 }

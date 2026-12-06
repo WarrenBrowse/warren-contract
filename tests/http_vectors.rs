@@ -1451,6 +1451,7 @@ fn session_route_open_request_shape() {
     let blob = SealedToApiBlob::from_bytes([0x44; SEALED_TO_API_LEN]);
     let req = SessionRouteOpenRequest {
         locator_b64: blob.clone(),
+        instance_id: 0,
     };
     assert_eq!(
         json(&req),
@@ -1546,6 +1547,7 @@ fn session_route_renew_lists_default_to_empty_when_absent() {
 fn session_route_close_request_shape() {
     let req = SessionRouteCloseRequest {
         route_serials_hex: vec!["04".repeat(32)],
+        instance_id: 0,
     };
     assert_eq!(
         json(&req),
@@ -1572,6 +1574,7 @@ fn route_dtos_never_print_a_serial_or_a_blob() {
             "{:?}",
             SessionRouteOpenRequest {
                 locator_b64: blob.clone(),
+                instance_id: 0,
             }
         ),
         format!(
@@ -1600,6 +1603,7 @@ fn route_dtos_never_print_a_serial_or_a_blob() {
             "{:?}",
             SessionRouteCloseRequest {
                 route_serials_hex: vec![serial.clone()],
+                instance_id: 0,
             }
         ),
     ];
@@ -2036,4 +2040,83 @@ fn session_close_and_entitlement_release_carry_the_instance_id_and_omit_zero() {
     )
     .expect("a release without instance_id");
     assert_eq!(legacy.instance_id, 0);
+}
+
+#[test]
+fn an_exit_instance_id_carries_its_start_second_above_its_random_bits() {
+    // Frozen layout (warren-core doc 107 section 23.17): the API orders two
+    // processes of one exit by the start in the high 32 bits, so the layout
+    // is the wire. 2026-12-06T00:00:00Z with random bits 0xDEADBEEF.
+    let id = exit_instance_id(1_796_515_200, 0xDEAD_BEEF);
+    assert_eq!(id, 0x6B14_A580_DEAD_BEEF);
+    assert_eq!(exit_instance_started_at(id), 1_796_515_200);
+    assert_eq!(EXIT_INSTANCE_RANDOM_BITS, 32);
+    assert!(
+        exit_instance_id(1_796_515_201, 0) > exit_instance_id(1_796_515_200, u32::MAX),
+        "a later start always reads as a larger id, whatever the random bits"
+    );
+    assert_eq!(
+        exit_instance_started_at(exit_instance_id(u64::MAX, 7)),
+        u64::from(u32::MAX),
+        "a start past the field saturates"
+    );
+}
+
+#[test]
+fn a_retired_exit_process_is_refused_with_its_own_reason() {
+    // Only an exit that sends an instance id can be retired, and such an
+    // exit knows this reason; an older reader maps the session one to
+    // `unknown`.
+    let open = SessionOpenResponse {
+        admitted: false,
+        max: 1,
+        current: 1,
+        reason: Some(SessionRejectReason::InstanceRetired),
+    };
+    assert_eq!(json(&open)["reason"], "instance_retired");
+    roundtrips(&open);
+    let spend = PortEntitlementSpendResponse {
+        granted: false,
+        reason: Some(PortEntitlementRejectReason::InstanceRetired),
+    };
+    assert_eq!(json(&spend)["reason"], "instance_retired");
+    roundtrips(&spend);
+    let route = SessionRouteOpenResponse {
+        admitted: false,
+        route_serial_hex: None,
+        reason: Some(RouteOpenRefusal::InstanceRetired),
+    };
+    assert_eq!(json(&route)["reason"], "instance_retired");
+    roundtrips(&route);
+}
+
+#[test]
+fn route_open_and_close_carry_the_instance_id_and_omit_zero() {
+    let blob = SealedToApiBlob::from_bytes([0x44; SEALED_TO_API_LEN]);
+    let open: SessionRouteOpenRequest =
+        serde_json::from_value(serde_json::json!({ "locator_b64": json(&blob) }))
+            .expect("a route open without instance_id");
+    assert_eq!(open.instance_id, 0);
+    assert!(
+        json(&open).get("instance_id").is_none(),
+        "0 stays off the wire"
+    );
+    let open = SessionRouteOpenRequest {
+        instance_id: 9,
+        ..open
+    };
+    assert_eq!(json(&open)["instance_id"], 9);
+    roundtrips(&open);
+
+    let close = SessionRouteCloseRequest {
+        route_serials_hex: vec!["ab".repeat(32)],
+        instance_id: 0,
+    };
+    assert!(json(&close).get("instance_id").is_none());
+    let close = SessionRouteCloseRequest {
+        instance_id: 9,
+        ..close
+    };
+    assert_eq!(json(&close)["instance_id"], 9);
+    roundtrips(&close);
 }
