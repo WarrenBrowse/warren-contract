@@ -226,6 +226,13 @@ fn a_heartbeat_carries_either_form_and_a_v1_reads_back_byte_for_byte() {
     ] {
         let json = case_json(&v, name);
         let manifest = ReleaseManifest::from_json(json).expect("parse");
+        let fields = &v["exit_release"]["fields"];
+        assert_eq!(
+            manifest.release_version(),
+            fields["release_version"],
+            "{name}"
+        );
+        assert_eq!(manifest.generation(), fields["generation"], "{name}");
         let response = RegisterExitResponse {
             update: Some(manifest),
             ..RegisterExitResponse::default()

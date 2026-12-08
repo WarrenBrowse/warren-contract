@@ -396,6 +396,16 @@ impl ReleaseManifest {
             Self::V2(m) => m.generation,
         }
     }
+
+    /// The release the manifest claims, before any verification: a label
+    /// for a status line, never an authorization.
+    #[must_use]
+    pub fn release_version(&self) -> &str {
+        match self {
+            Self::V1(m) => &m.release_version,
+            Self::V2(m) => &m.release_version,
+        }
+    }
 }
 
 impl Serialize for ReleaseManifest {
