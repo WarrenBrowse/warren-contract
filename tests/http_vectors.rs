@@ -193,7 +193,7 @@ fn register_exit_response_update_directive_shape() {
     );
     let resp = RegisterExitResponse {
         drain: None,
-        update: Some(manifest),
+        update: Some(manifest.into()),
         epoch_lease_enforce: false,
         releases_earlier_instances: false,
     };
@@ -646,7 +646,7 @@ fn admin_create_release_request_embeds_the_signed_manifest() {
         &ed25519_dalek::SigningKey::from_bytes(&[0xab; 32]),
     );
     let req = AdminCreateReleaseRequest {
-        manifest: manifest.clone(),
+        manifest: manifest.into(),
     };
     let v = json(&req);
     assert_eq!(v["manifest"]["release_version"], "v0.7.0-3-gabc1234");

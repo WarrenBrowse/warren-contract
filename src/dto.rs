@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 pub use warrenguard_wire::ExitId;
 
 use crate::pf_attribution::AttributionTag;
-use crate::release::SignedReleaseManifest;
+use crate::release::ReleaseManifest;
 
 // ---------------------------------------------------------------------------
 // Validation newtypes. Owning the shape rules here lets every DTO that
@@ -1752,8 +1752,11 @@ pub struct RegisterExitResponse {
     /// release (doc 54). The signed manifest is embedded verbatim: the
     /// node re-verifies it against its pinned offline signer key, so
     /// the transport (and warren-api itself) adds no update authority.
+    /// A `/1` manifest serializes exactly as before; a `/2` one reaches a
+    /// node only once the whole fleet runs a release that reads it, which
+    /// the signer's switch to `/2` waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub update: Option<SignedReleaseManifest>,
+    pub update: Option<ReleaseManifest>,
     /// The API asks every exit to end a session admitted on a token whose
     /// lease stays of a past epoch past the exit's grace window, whether or
     /// not its client announced that it refreshes (warren-core doc 107
@@ -2068,12 +2071,12 @@ pub struct AdminReleasesResponse {
 }
 
 /// Request for `POST /v1/admin/releases`: the offline-signed manifest,
-/// embedded verbatim. The server re-verifies the signature against its
-/// pinned release-signer key before cataloguing.
+/// embedded verbatim. The server re-verifies it against its pinned
+/// release-signer keys before cataloguing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminCreateReleaseRequest {
-    /// Signed manifest produced by `wapi admin-sign-release`.
-    pub manifest: SignedReleaseManifest,
+    /// Signed manifest of either form.
+    pub manifest: ReleaseManifest,
 }
 
 /// Request for `POST /v1/admin/rollouts`.

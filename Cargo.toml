@@ -21,7 +21,7 @@ members = ["warren-discovery"]
 warrenguard-wire = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "088662549074be9cecb39ee3f6270ffc8548f311" }
 warrenguard-multihop = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "088662549074be9cecb39ee3f6270ffc8548f311" }
 # The signature registries, signature sets and succession statements the
-# anchor table and the signed envelope rest on.
+# anchor table, the signed envelope and the release manifests `/2` rest on.
 warrenguard-suite = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "088662549074be9cecb39ee3f6270ffc8548f311" }
 # Dev-only: anchors the entitlement envelope's token length on the engine's.
 warrenguard-token = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "088662549074be9cecb39ee3f6270ffc8548f311" }
@@ -56,7 +56,8 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 # For ExitId, re-exported by the /v1 DTOs.
 warrenguard-wire = { workspace = true }
-# The typed anchor table: each anchor's key set, policy rows and succession.
+# The typed anchor table (each anchor's key set, policy rows and succession)
+# and the signature sets over the release manifests `/2`.
 warrenguard-suite = { workspace = true, features = ["signatures"] }
 # The X-Warren request-signing procedure (client side) lives here so the SDK
 # and the backend cannot drift on how a signature is computed, not only on the
@@ -97,5 +98,5 @@ warrenguard-suite = { workspace = true, features = ["agility-drill"] }
 [patch."https://github.com/WarrenBrowse/warrenguard.git"]
 warrenguard-wire = { path = "../warrenguard/crates/warrenguard-wire" }
 warrenguard-multihop = { path = "../warrenguard/crates/warrenguard-multihop" }
-warrenguard-token = { path = "../warrenguard/crates/warrenguard-token" }
 warrenguard-suite = { path = "../warrenguard/crates/warrenguard-suite" }
+warrenguard-token = { path = "../warrenguard/crates/warrenguard-token" }

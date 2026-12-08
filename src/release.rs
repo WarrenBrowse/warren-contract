@@ -12,9 +12,22 @@
 //! recipe as the signed relay list; any field reorder/rename/retype is a
 //! wire break and requires bumping [`RELEASE_MANIFEST_VERSION`], never
 //! mutating the v1 shape (golden vector pins it).
+//!
+//! The manifest `/2` ([`SignedReleaseManifestV2`]) carries a signature set
+//! (plan rule R3) by the keys of a [`ReleaseAnchor`] in place of the single
+//! Ed25519 signature. A reader dispatches on `version` alone and never reads
+//! a `/2` as a `/1`; [`ReleaseAcceptance`] says whether the frozen `/1` form
+//! is still accepted beside it. The wclaude update manifest `/2` is signed
+//! the same way, its set detached ([`verify_wclaude_manifest`]). The golden
+//! vector `vectors/release_manifest_v2.json` pins both.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use warrenguard_suite::signature::{
+    AnchorKey, Hedge, HolderSeed, JsonSetEntry, KeyClass, KeyError, KeyPurpose, PublicKey,
+    SetRefusal, SignatureSet, SigningKey as SetSigningKey, Verification, evaluate,
+};
+use warrenguard_suite::{PolicyRow, SigAlg, SigPolicy};
 
 use crate::redact;
 
@@ -228,6 +241,500 @@ pub enum ReleaseError {
         /// Length actually received.
         got: usize,
     },
+    /// A `/1` manifest where [`ReleaseAcceptance::SignatureSetRequired`]
+    /// holds.
+    #[error("the release manifest /1 form is no longer accepted: a signature set is required")]
+    LegacyFormRefused,
+    /// A `/1` manifest and an anchor that pins no legacy signer.
+    #[error("the release manifest /1 form has no pinned signer to verify against")]
+    NoLegacyPin,
+    /// A signature set entry without a suite, or with a key id or signature
+    /// that is not hex.
+    #[error("malformed release manifest signature set")]
+    MalformedSignatures,
+    /// The signature set leaves a clause of the release policy uncovered.
+    #[error("release manifest signature set refused: {0}")]
+    Uncovered(SetRefusal),
+}
+
+/// Version of the manifest whose authority is a signature set.
+pub const RELEASE_MANIFEST_V2_VERSION: u32 = 2;
+
+/// The domain the body of a `/2` exit release manifest opens with.
+const EXIT_RELEASE_DOMAIN: &[u8] = b"warren/exit-release-manifest/v2\n";
+
+/// The domain the body of a wclaude update manifest `/2` opens with.
+const WCLAUDE_MANIFEST_DOMAIN: &[u8] = b"warren/wclaude-update-manifest/v2\n";
+
+/// Signed release manifest `/2`: the `/1` fields without the Ed25519 signer,
+/// and a signature set over the domain-separated canonical preimage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedReleaseManifestV2 {
+    /// Must equal [`RELEASE_MANIFEST_V2_VERSION`].
+    pub version: u32,
+    /// Target build identifier, as in `/1`.
+    pub release_version: String,
+    /// Environment the release is for, as in `/1`.
+    pub channel: String,
+    /// Lowercase hex SHA-256 of the binary.
+    pub binary_sha256_hex: String,
+    /// Exact byte size of the binary.
+    pub binary_size: u64,
+    /// Monotonic authority version (anti-rollback).
+    pub generation: u64,
+    /// Unix epoch seconds at which the manifest was signed.
+    pub signed_at: u64,
+    /// Unix epoch seconds after which the manifest MUST NOT be trusted.
+    pub expires_at: u64,
+    /// The signature set, every entry over the same body.
+    pub signatures: Vec<JsonSetEntry>,
+}
+
+/// The preimage of `/2`: [`SignedReleaseManifestV2`] minus `signatures`, in
+/// declaration order. Any mutation is a `/3`.
+#[derive(Serialize)]
+struct UnsignedReleaseManifestV2<'a> {
+    version: u32,
+    release_version: &'a str,
+    channel: &'a str,
+    binary_sha256_hex: &'a str,
+    binary_size: u64,
+    generation: u64,
+    signed_at: u64,
+    expires_at: u64,
+}
+
+/// What a release manifest authorizes, as a signer states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseTerms {
+    /// Exact `--version` string of the binary.
+    pub release_version: String,
+    /// Environment the release is for.
+    pub channel: String,
+    /// Lowercase hex SHA-256 of the binary.
+    pub binary_sha256_hex: String,
+    /// Byte size of the binary.
+    pub binary_size: u64,
+    /// Catalogue generation.
+    pub generation: u64,
+    /// Unix epoch seconds of signing.
+    pub signed_at: u64,
+    /// Unix epoch seconds of expiry.
+    pub expires_at: u64,
+}
+
+fn v2_body(m: &SignedReleaseManifestV2) -> Vec<u8> {
+    let unsigned = UnsignedReleaseManifestV2 {
+        version: m.version,
+        release_version: &m.release_version,
+        channel: &m.channel,
+        binary_sha256_hex: &m.binary_sha256_hex,
+        binary_size: m.binary_size,
+        generation: m.generation,
+        signed_at: m.signed_at,
+        expires_at: m.expires_at,
+    };
+    let mut body = EXIT_RELEASE_DOMAIN.to_vec();
+    // Infallible for this owned-scalar schema: an empty preimage would only
+    // ever fail to verify.
+    body.extend(serde_json::to_vec(&unsigned).unwrap_or_default());
+    body
+}
+
+/// A release manifest of either form, read by its `version` alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseManifest {
+    /// The frozen `/1` form, one Ed25519 signature.
+    V1(SignedReleaseManifest),
+    /// The `/2` form, a signature set.
+    V2(SignedReleaseManifestV2),
+}
+
+#[derive(Deserialize)]
+struct VersionProbe {
+    version: u32,
+}
+
+impl From<SignedReleaseManifest> for ReleaseManifest {
+    fn from(manifest: SignedReleaseManifest) -> Self {
+        Self::V1(manifest)
+    }
+}
+
+impl From<SignedReleaseManifestV2> for ReleaseManifest {
+    fn from(manifest: SignedReleaseManifestV2) -> Self {
+        Self::V2(manifest)
+    }
+}
+
+impl ReleaseManifest {
+    /// Parses a manifest of either form.
+    ///
+    /// # Errors
+    ///
+    /// [`ReleaseError::InputTooLarge`] above [`MAX_MANIFEST_JSON_LEN`],
+    /// [`ReleaseError::Json`] for JSON that is not the form its `version`
+    /// names, [`ReleaseError::UnsupportedVersion`] for another version.
+    pub fn from_json(json: &str) -> Result<Self, ReleaseError> {
+        if json.len() > MAX_MANIFEST_JSON_LEN {
+            return Err(ReleaseError::InputTooLarge { got: json.len() });
+        }
+        match serde_json::from_str::<VersionProbe>(json)?.version {
+            RELEASE_MANIFEST_VERSION => Ok(Self::V1(serde_json::from_str(json)?)),
+            RELEASE_MANIFEST_V2_VERSION => Ok(Self::V2(serde_json::from_str(json)?)),
+            got => Err(ReleaseError::UnsupportedVersion { got }),
+        }
+    }
+
+    /// The generation the manifest claims, before any verification: the
+    /// floor a node reads from the record of the release it runs.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        match self {
+            Self::V1(m) => m.generation,
+            Self::V2(m) => m.generation,
+        }
+    }
+}
+
+impl Serialize for ReleaseManifest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::V1(m) => m.serialize(serializer),
+            Self::V2(m) => m.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReleaseManifest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let version = value
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| serde::de::Error::missing_field("version"))?;
+        let parsed = if version == u64::from(RELEASE_MANIFEST_VERSION) {
+            serde_json::from_value(value).map(Self::V1)
+        } else if version == u64::from(RELEASE_MANIFEST_V2_VERSION) {
+            serde_json::from_value(value).map(Self::V2)
+        } else {
+            return Err(serde::de::Error::custom(
+                "unsupported release manifest version",
+            ));
+        };
+        parsed.map_err(serde::de::Error::custom)
+    }
+}
+
+/// Which forms a release verifier accepts. The switch between them is a
+/// release of the verifier, never a field of the manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseAcceptance {
+    /// The frozen `/1` form by the legacy pin, or a `/2` whose set meets
+    /// [`release_policy_row`]: the image that ships before the signer moves
+    /// to `/2`.
+    EitherForm,
+    /// The `/2` form alone: the image that ships once every node accepts it.
+    SignatureSetRequired,
+}
+
+/// The keys a release verifier holds: the legacy Ed25519 signer of the `/1`
+/// form, and the anchor keys a `/2` set is verified against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAnchor {
+    legacy_pin_hex: Option<String>,
+    keys: Vec<AnchorKey>,
+}
+
+impl ReleaseAnchor {
+    /// An anchor from its legacy pin (64 hex) and its keys.
+    #[must_use]
+    pub const fn new(legacy_pin_hex: Option<String>, keys: Vec<AnchorKey>) -> Self {
+        Self {
+            legacy_pin_hex,
+            keys,
+        }
+    }
+
+    /// An anchor from its legacy pin and the content of an anchor file
+    /// ([`parse_anchor_file`]); every key of the file signs objects.
+    ///
+    /// # Errors
+    ///
+    /// As [`parse_anchor_file`].
+    pub fn from_anchor_file(
+        legacy_pin_hex: Option<String>,
+        anchor_file: &str,
+    ) -> Result<Self, AnchorFileError> {
+        let keys = parse_anchor_file(anchor_file)?
+            .into_iter()
+            .map(|key| AnchorKey {
+                key,
+                purpose: KeyPurpose::Objects,
+            })
+            .collect();
+        Ok(Self::new(legacy_pin_hex, keys))
+    }
+
+    /// The legacy pin, if any.
+    #[must_use]
+    pub fn legacy_pin_hex(&self) -> Option<&str> {
+        self.legacy_pin_hex.as_deref()
+    }
+
+    /// The anchor keys.
+    #[must_use]
+    pub fn keys(&self) -> &[AnchorKey] {
+        &self.keys
+    }
+}
+
+/// The policy row every release document is verified under: the hybrid
+/// policy, the anchor suite offered and accepted.
+///
+/// # Panics
+///
+/// Never: the row offers exactly what it accepts and its policy is not the
+/// legacy one, the two conditions [`PolicyRow::new`] checks.
+#[must_use]
+pub fn release_policy_row() -> PolicyRow {
+    PolicyRow::new(
+        SigPolicy::Hybrid,
+        vec![SigAlg::ANCHOR],
+        vec![SigAlg::ANCHOR],
+        Vec::new(),
+    )
+    .expect("a hybrid row offering what it accepts")
+}
+
+fn verify_set(
+    keys: &[AnchorKey],
+    body: &[u8],
+    entries: &[JsonSetEntry],
+) -> Result<(), SetCheckError> {
+    let set = SignatureSet::from_json_entries(entries).map_err(|_| SetCheckError::Malformed)?;
+    evaluate(
+        keys,
+        &release_policy_row(),
+        body,
+        &set,
+        Verification::Object,
+    )
+    .map_err(SetCheckError::Uncovered)
+}
+
+enum SetCheckError {
+    Malformed,
+    Uncovered(SetRefusal),
+}
+
+impl From<SetCheckError> for ReleaseError {
+    fn from(e: SetCheckError) -> Self {
+        match e {
+            SetCheckError::Malformed => Self::MalformedSignatures,
+            SetCheckError::Uncovered(refusal) => Self::Uncovered(refusal),
+        }
+    }
+}
+
+/// Verifies a release manifest of either form against `anchor`, under
+/// `acceptance`. A `/1` is checked as [`verify_release_manifest`] does,
+/// against the anchor's legacy pin; a `/2` by its signature set.
+///
+/// # Errors
+///
+/// As [`verify_release_manifest`] for a `/1`, and
+/// [`ReleaseError::LegacyFormRefused`], [`ReleaseError::NoLegacyPin`],
+/// [`ReleaseError::MalformedSignatures`], [`ReleaseError::Uncovered`].
+pub fn verify_release_manifest_under(
+    json: &str,
+    anchor: &ReleaseAnchor,
+    acceptance: ReleaseAcceptance,
+) -> Result<VerifiedRelease, ReleaseError> {
+    match ReleaseManifest::from_json(json)? {
+        ReleaseManifest::V1(_) => match acceptance {
+            ReleaseAcceptance::SignatureSetRequired => Err(ReleaseError::LegacyFormRefused),
+            ReleaseAcceptance::EitherForm => {
+                let pin = anchor.legacy_pin_hex().ok_or(ReleaseError::NoLegacyPin)?;
+                verify_release_manifest(json, pin)
+            }
+        },
+        ReleaseManifest::V2(m) => {
+            verify_set(anchor.keys(), &v2_body(&m), &m.signatures)?;
+            Ok(VerifiedRelease {
+                release_version: m.release_version,
+                channel: m.channel,
+                binary_sha256_hex: m.binary_sha256_hex,
+                binary_size: m.binary_size,
+                generation: m.generation,
+                signed_at: m.signed_at,
+                expires_at: m.expires_at,
+            })
+        }
+    }
+}
+
+/// Why a release signer cannot sign.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SignerError {
+    /// The key cannot be derived, or did not sign.
+    #[error("release signer key: {0}")]
+    Key(#[from] KeyError),
+}
+
+/// The signing key of a release document holder of `class` (plan rule R7:
+/// one seed per key holder, the anchor suite derived under its label).
+///
+/// # Errors
+///
+/// [`SignerError::Key`] for a class label outside `[a-z0-9_]`.
+pub fn release_signing_key(
+    seed: &HolderSeed,
+    class: &'static str,
+) -> Result<SetSigningKey, SignerError> {
+    Ok(SetSigningKey::derive(
+        seed,
+        KeyClass::new(class)?,
+        SigAlg::ANCHOR,
+        KeyPurpose::Objects,
+    )?)
+}
+
+fn sign_entries(
+    body: &[u8],
+    signers: &[(&SetSigningKey, Hedge)],
+) -> Result<Vec<JsonSetEntry>, SignerError> {
+    let mut set = SignatureSet::default();
+    for (key, rnd) in signers {
+        set.sign(key, body, rnd)?;
+    }
+    Ok(set.to_json_entries())
+}
+
+/// Signs a release manifest `/2` for `terms`, one entry per signer, each
+/// hedged with its own fresh [`Hedge`].
+///
+/// # Errors
+///
+/// [`SignerError::Key`] if a signer produced no signature.
+pub fn sign_release_manifest_v2(
+    terms: &ReleaseTerms,
+    signers: &[(&SetSigningKey, Hedge)],
+) -> Result<SignedReleaseManifestV2, SignerError> {
+    let mut manifest = SignedReleaseManifestV2 {
+        version: RELEASE_MANIFEST_V2_VERSION,
+        release_version: terms.release_version.clone(),
+        channel: terms.channel.clone(),
+        binary_sha256_hex: terms.binary_sha256_hex.clone(),
+        binary_size: terms.binary_size,
+        generation: terms.generation,
+        signed_at: terms.signed_at,
+        expires_at: terms.expires_at,
+        signatures: Vec::new(),
+    };
+    manifest.signatures = sign_entries(&v2_body(&manifest), signers)?;
+    Ok(manifest)
+}
+
+/// Why a wclaude update manifest `/2` is refused.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WclaudeManifestError {
+    /// The detached set is not a JSON array of entries.
+    #[error("invalid wclaude manifest signature set: {0}")]
+    Json(#[from] serde_json::Error),
+    /// A set entry without a suite, or with a key id or signature that is
+    /// not hex.
+    #[error("malformed wclaude manifest signature set")]
+    MalformedSignatures,
+    /// The set leaves a clause of the release policy uncovered.
+    #[error("wclaude manifest signature set refused: {0}")]
+    Uncovered(SetRefusal),
+}
+
+fn wclaude_body(manifest: &[u8]) -> Vec<u8> {
+    let mut body = WCLAUDE_MANIFEST_DOMAIN.to_vec();
+    body.extend_from_slice(manifest);
+    body
+}
+
+/// Verifies the detached signature set of a wclaude update manifest `/2`
+/// over the manifest bytes as served. The manifest's own fields are the
+/// launcher's to read once this holds.
+///
+/// # Errors
+///
+/// See [`WclaudeManifestError`]; every variant refuses the manifest.
+pub fn verify_wclaude_manifest(
+    manifest: &[u8],
+    sigset_json: &str,
+    keys: &[AnchorKey],
+) -> Result<(), WclaudeManifestError> {
+    let entries: Vec<JsonSetEntry> = serde_json::from_str(sigset_json)?;
+    verify_set(keys, &wclaude_body(manifest), &entries).map_err(|e| match e {
+        SetCheckError::Malformed => WclaudeManifestError::MalformedSignatures,
+        SetCheckError::Uncovered(refusal) => WclaudeManifestError::Uncovered(refusal),
+    })
+}
+
+/// Signs a wclaude update manifest `/2` and returns its detached set as the
+/// JSON array the channel serves beside it.
+///
+/// # Errors
+///
+/// [`SignerError::Key`] if a signer produced no signature.
+pub fn sign_wclaude_manifest(
+    manifest: &[u8],
+    signers: &[(&SetSigningKey, Hedge)],
+) -> Result<String, SignerError> {
+    let entries = sign_entries(&wclaude_body(manifest), signers)?;
+    // Infallible: a list of string triples always serializes.
+    Ok(serde_json::to_string(&entries).unwrap_or_default())
+}
+
+/// Why an anchor file is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum AnchorFileError {
+    /// A line is not `<suite text id> <public key hex>`.
+    #[error("anchor file line {0} is not `<suite> <public key hex>`")]
+    Line(usize),
+    /// A key of a registered suite its decoder refuses.
+    #[error("anchor file line {0} holds a key its suite refuses")]
+    Key(usize),
+}
+
+/// Reads an anchor file: one key per line, `<suite text id> <public key
+/// hex>`, with `#` comments and blank lines. A suite this build does not
+/// know is skipped (it can verify nothing with it); an empty suite field
+/// never names one.
+///
+/// # Errors
+///
+/// [`AnchorFileError::Line`] for a line of another shape or a key that is
+/// not hex, [`AnchorFileError::Key`] for a key its suite's decoder refuses.
+pub fn parse_anchor_file(text: &str) -> Result<Vec<PublicKey>, AnchorFileError> {
+    let mut keys = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let number = index + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let (Some(suite), Some(key_hex), None) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(AnchorFileError::Line(number));
+        };
+        let bytes = hex::decode(key_hex).map_err(|_| AnchorFileError::Line(number))?;
+        let Ok(alg) = SigAlg::from_text_id(suite) else {
+            continue;
+        };
+        keys.push(PublicKey::decode(alg, &bytes).map_err(|_| AnchorFileError::Key(number))?);
+    }
+    Ok(keys)
 }
 
 /// Signs a release manifest. Offline signer side only (`wapi
