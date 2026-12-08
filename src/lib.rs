@@ -4,6 +4,10 @@
 //! - [`ss58`]: wallet-identity address codec (Warren prefix `13295`, `wb…`).
 //! - [`auth`]: the `X-Warren-*` request-signing rule (header names,
 //!   canonical message, client-side signer).
+//! - [`account_keys`]: the key sets of accounts, nodes and administrators,
+//!   their registration, succession and the account move.
+//! - [`auth_v2`]: authentication `/v2`, one composite-signed login and a
+//!   session bound to a device and an audience.
 //! - [`dto`]: the HTTP `/v1` API request/response types.
 //! - [`release`]: the offline-signed exit-release manifest (fleet update
 //!   authority).
@@ -25,7 +29,9 @@
 //! carries the signed relay list / roster / multi-hop directory formats and
 //! the relay selector.
 
+pub mod account_keys;
 pub mod auth;
+pub mod auth_v2;
 pub mod device_revocation;
 pub mod dto;
 pub mod env;

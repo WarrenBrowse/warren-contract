@@ -136,11 +136,101 @@ pub fn verify_refusal(
     wallet: &VerifyingKey,
     device_id: &DeviceId,
 ) -> Result<(), DeviceRevocationError> {
-    let IssuanceRefusal::DeviceRevoked { revocation } = refusal else {
+    let IssuanceRefusal::DeviceRevoked { revocation, .. } = refusal else {
         return Err(DeviceRevocationError::NotRevoked);
     };
     let statement = revocation.as_ref().ok_or(DeviceRevocationError::Unsigned)?;
     verify(statement, wallet, device_id)
+}
+
+/// Domain separator of the `/v2` statement, signed by the account's key set.
+pub const DOMAIN_V2: &[u8] = b"warren/device-revocation/v2";
+
+/// The message the account's login key signs under `/v2`: [`DOMAIN_V2`],
+/// the 32-byte account id (the address's bytes, whichever its form), the
+/// device id and `revoked_at` as u64 big-endian. Frozen by
+/// `vectors/device_revocation_v2.json`.
+#[must_use]
+pub fn signed_message_v2(
+    account: &crate::ss58::AccountAddress,
+    device_id: &DeviceId,
+    revoked_at_unix_secs: u64,
+) -> Vec<u8> {
+    let mut message = DOMAIN_V2.to_vec();
+    message.extend_from_slice(account.id());
+    message.extend_from_slice(device_id.as_bytes());
+    message.extend_from_slice(&revoked_at_unix_secs.to_be_bytes());
+    message
+}
+
+/// Sign the revocation of `device_id` with the account's login key, as the
+/// revoking device does under `/v2`.
+///
+/// # Errors
+///
+/// [`DeviceRevocationError::Malformed`] when the key cannot sign.
+pub fn sign_v2(
+    login_key: &warrenguard_suite::signature::SigningKey,
+    account: &crate::ss58::AccountAddress,
+    device_id: &DeviceId,
+    revoked_at_unix_secs: u64,
+    hedge: &crate::account_keys::Hedge,
+) -> Result<crate::dto::DeviceRevocationV2, DeviceRevocationError> {
+    let mut set = warrenguard_suite::signature::SignatureSet::default();
+    set.sign(
+        login_key,
+        &signed_message_v2(account, device_id, revoked_at_unix_secs),
+        hedge,
+    )
+    .map_err(|_| DeviceRevocationError::Malformed)?;
+    Ok(crate::dto::DeviceRevocationV2 {
+        revoked_at_unix_secs,
+        signatures: set.to_json_entries(),
+    })
+}
+
+/// Check that the account's key set signed the `/v2` revocation of
+/// `device_id`: the API runs it against the account's registered set, the
+/// revoked device against the set its own seed derives.
+///
+/// # Errors
+///
+/// [`DeviceRevocationError::Malformed`] for a set that does not decode,
+/// [`DeviceRevocationError::BadSignature`] otherwise.
+pub fn verify_v2(
+    statement: &crate::dto::DeviceRevocationV2,
+    keys: &crate::account_keys::KeySet,
+    device_id: &DeviceId,
+) -> Result<(), DeviceRevocationError> {
+    let set = warrenguard_suite::signature::SignatureSet::from_json_entries(&statement.signatures)
+        .map_err(|_| DeviceRevocationError::Malformed)?;
+    keys.verify_object(
+        &signed_message_v2(keys.address(), device_id, statement.revoked_at_unix_secs),
+        &set,
+    )
+    .map_err(|_| DeviceRevocationError::BadSignature)
+}
+
+/// What the device `device_id` of the account whose key set is `keys` may
+/// conclude from a 403 refusal under `/v2`: `Ok(())` only for a
+/// `device_revoked` carrying a `/v2` statement this account signed for this
+/// device.
+///
+/// # Errors
+///
+/// [`DeviceRevocationError`]: disconnect and keep the identity.
+pub fn verify_refusal_v2(
+    refusal: &IssuanceRefusal,
+    keys: &crate::account_keys::KeySet,
+    device_id: &DeviceId,
+) -> Result<(), DeviceRevocationError> {
+    let IssuanceRefusal::DeviceRevoked { revocation_v2, .. } = refusal else {
+        return Err(DeviceRevocationError::NotRevoked);
+    };
+    let statement = revocation_v2
+        .as_ref()
+        .ok_or(DeviceRevocationError::Unsigned)?;
+    verify_v2(statement, keys, device_id)
 }
 
 #[cfg(test)]

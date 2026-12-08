@@ -128,15 +128,74 @@ fn checksum(prefix_bytes: &[u8], pubkey: &[u8; PUBKEY_LEN]) -> [u8; CHECKSUM_LEN
 /// Infallible: every 32-byte input maps to a valid address.
 #[must_use]
 pub fn encode(pubkey: &[u8; PUBKEY_LEN]) -> String {
-    let prefix_bytes = encode_prefix(WARREN_SS58_PREFIX);
-    let cs = checksum(&prefix_bytes, pubkey);
+    encode_with(WARREN_SS58_PREFIX, pubkey)
+}
+
+fn encode_with(prefix: u16, payload: &[u8; PUBKEY_LEN]) -> String {
+    let prefix_bytes = encode_prefix(prefix);
+    let cs = checksum(&prefix_bytes, payload);
 
     let mut buf = [0u8; DECODED_LEN];
     buf[..PREFIX_LEN].copy_from_slice(&prefix_bytes);
-    buf[PREFIX_LEN..PREFIX_LEN + PUBKEY_LEN].copy_from_slice(pubkey);
+    buf[PREFIX_LEN..PREFIX_LEN + PUBKEY_LEN].copy_from_slice(payload);
     buf[PREFIX_LEN + PUBKEY_LEN..].copy_from_slice(&cs);
 
     bs58::encode(buf).into_string()
+}
+
+/// Length of an account id: the 32 bytes either address form carries.
+pub const ACCOUNT_ID_LEN: usize = PUBKEY_LEN;
+
+/// SS58 network prefix of an account address derived from a hash of the
+/// account's key set (warren-contract `account_keys`). Every such address
+/// starts with **`wq`**, so it never reads as a `wb…` address whose 32
+/// bytes are a public key. Frozen by `vectors/account_keys_v1.json`.
+pub const WARREN_KEYSET_SS58_PREFIX: u16 = 16369;
+
+/// An account address, by the derivation of its 32 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccountAddress {
+    /// `wb…`: the account's address key, the Ed25519 public key a recovery
+    /// phrase derives (the form of every account created so far).
+    Legacy([u8; ACCOUNT_ID_LEN]),
+    /// `wq…`: a versioned hash of the account's first key set
+    /// ([`crate::account_keys::keyset_account_id`]).
+    KeySet([u8; ACCOUNT_ID_LEN]),
+}
+
+impl AccountAddress {
+    /// The 32 bytes of the address.
+    #[must_use]
+    pub const fn id(&self) -> &[u8; ACCOUNT_ID_LEN] {
+        match self {
+            Self::Legacy(id) | Self::KeySet(id) => id,
+        }
+    }
+
+    /// The SS58 text of the address under its own prefix.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        match self {
+            Self::Legacy(id) => encode_with(WARREN_SS58_PREFIX, id),
+            Self::KeySet(id) => encode_with(WARREN_KEYSET_SS58_PREFIX, id),
+        }
+    }
+
+    /// Decode either form, telling them apart by the network prefix.
+    ///
+    /// # Errors
+    ///
+    /// As [`decode`], with [`Ss58Error::WrongNetwork`] for a prefix that is
+    /// neither of the two.
+    pub fn decode(address: &str) -> Result<Self, Ss58Error> {
+        match decode_with(WARREN_SS58_PREFIX, address) {
+            Ok(id) => Ok(Self::Legacy(id)),
+            Err(Ss58Error::WrongNetwork) => {
+                decode_with(WARREN_KEYSET_SS58_PREFIX, address).map(Self::KeySet)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Decodes a Warren SS58 address back into the raw 32-byte Ed25519
@@ -150,6 +209,10 @@ pub fn encode(pubkey: &[u8; PUBKEY_LEN]) -> String {
 ///
 /// See [`Ss58Error`].
 pub fn decode(address: &str) -> Result<[u8; PUBKEY_LEN], Ss58Error> {
+    decode_with(WARREN_SS58_PREFIX, address)
+}
+
+fn decode_with(prefix: u16, address: &str) -> Result<[u8; PUBKEY_LEN], Ss58Error> {
     // Cheap length gate BEFORE the O(n^2) base58 decode: this runs on
     // unauthenticated input (auth header), so an oversized string must
     // never reach the quadratic path.
@@ -165,7 +228,7 @@ pub fn decode(address: &str) -> Result<[u8; PUBKEY_LEN], Ss58Error> {
         return Err(Ss58Error::BadLength);
     }
 
-    let expected_prefix = encode_prefix(WARREN_SS58_PREFIX);
+    let expected_prefix = encode_prefix(prefix);
     if data[..PREFIX_LEN] != expected_prefix {
         return Err(Ss58Error::WrongNetwork);
     }

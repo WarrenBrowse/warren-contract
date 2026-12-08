@@ -4871,6 +4871,20 @@ pub struct DeviceRevocation {
     pub signature_hex: String,
 }
 
+/// The holder's signed revocation of one device under authentication
+/// `/v2`: the account's login key signs
+/// [`crate::device_revocation::signed_message_v2`] as a signature set. Sent
+/// as the body of `DELETE /v1/devices/{device_id}` by a client whose
+/// account has a registered key set; frozen by
+/// `vectors/device_revocation_v2.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRevocationV2 {
+    /// As [`DeviceRevocation::revoked_at_unix_secs`].
+    pub revoked_at_unix_secs: u64,
+    /// The signature set of the account's login key.
+    pub signatures: Vec<warrenguard_suite::signature::JsonSetEntry>,
+}
+
 /// `POST /v1/tokens/issue` response body (always HTTP 200; per-epoch outcome
 /// in the body). An epoch the policy refused carries `issued=false` and a
 /// `reject_reason`, so a partially-covered request still returns the epochs
@@ -5120,6 +5134,20 @@ pub enum AuthRefusal {
     /// [`crate::auth::SIGNATURE_WINDOW_SECS`] from the server's clock: the
     /// device clock is off, and the key may well be fine.
     ClockSkew,
+    /// This client's authentication is no longer accepted for this holder:
+    /// the holder registered a post-quantum key set and authenticates under
+    /// `/v2` only, or the server refuses `/v1` for everyone. The client
+    /// cannot fix it by itself; the app shows "Update required".
+    UpdateRequired,
+    /// The session of an authentication `/v2` request is past its expiry,
+    /// unknown to the server, or its device was revoked: the client logs in
+    /// again (`POST /v2/auth/login`).
+    SessionExpired,
+    /// A login names a holder with no registered key set: the client
+    /// registers one (`POST /v2/keys/register`), then logs in again.
+    NotRegistered,
+    /// The account moved to another address and is closed (decision D17).
+    AccountClosed,
 }
 
 /// Body of a refused `POST /v1/tokens/issue` or
@@ -5138,6 +5166,12 @@ pub enum IssuanceRefusal {
         /// older client compares `error` and ignores this member.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revocation: Option<DeviceRevocation>,
+        /// The statement signed by the account's key set, when the account
+        /// has one ([`crate::device_revocation::verify_refusal_v2`]). A
+        /// client without authentication `/v2` ignores this member and
+        /// keeps its identity, which is the safe reading.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revocation_v2: Option<DeviceRevocationV2>,
     },
     /// The device named by the request is not registered: the client
     /// registers it (`POST /v1/devices`), then asks again.

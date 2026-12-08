@@ -56,9 +56,10 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 # For ExitId, re-exported by the /v1 DTOs.
 warrenguard-wire = { workspace = true }
-# The typed anchor table (each anchor's key set, policy rows and succession)
-# and the signature sets over the release manifests `/2`.
-warrenguard-suite = { workspace = true, features = ["signatures"] }
+# The typed anchor table (each anchor's key set, policy rows and succession),
+# the signature sets over the release manifests `/2`, and the key sets, login
+# signatures and session tags (account_keys, auth_v2).
+warrenguard-suite = { workspace = true, features = ["signatures", "session"] }
 # The X-Warren request-signing procedure (client side) lives here so the SDK
 # and the backend cannot drift on how a signature is computed, not only on the
 # canonical message.

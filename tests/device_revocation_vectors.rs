@@ -115,12 +115,16 @@ fn the_refusal_carries_the_statement_and_keeps_its_error_string() {
     let v = vector();
     let refusal = IssuanceRefusal::DeviceRevoked {
         revocation: Some(sign(&wallet(&v), &device(&v), v.revoked_at_unix_secs)),
+        revocation_v2: None,
     };
     assert_eq!(
         serde_json::to_string(&refusal).expect("serializes"),
         v.refusal_json
     );
-    let bare = IssuanceRefusal::DeviceRevoked { revocation: None };
+    let bare = IssuanceRefusal::DeviceRevoked {
+        revocation: None,
+        revocation_v2: None,
+    };
     assert_eq!(
         serde_json::to_string(&bare).expect("serializes"),
         r#"{"error":"device_revoked"}"#
