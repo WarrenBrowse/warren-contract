@@ -418,7 +418,7 @@ pub fn verify_registration(
     }
     match address {
         AccountAddress::Legacy(id) => {
-            let address_key = PublicKey::decode(SigAlg::Ed25519Legacy, id)
+            let address_key = PublicKey::decode(SigAlg::FROZEN_FORMATS, id)
                 .map_err(|_| KeySetError::MissingAddressSignature)?;
             // The address key is generation 0, a frozen-format key: its row
             // is the legacy one, named here and readable from no field.
@@ -427,7 +427,7 @@ pub fn verify_registration(
                     key: address_key,
                     purpose: KeyPurpose::Objects,
                 }],
-                &PolicyRow::frozen_legacy(vec![SigAlg::Ed25519Legacy]),
+                &PolicyRow::frozen_legacy(vec![SigAlg::FROZEN_FORMATS]),
                 signed.statement_bytes(),
                 signed.signatures(),
                 Verification::Succession,
@@ -561,7 +561,7 @@ impl HolderKeys {
         hedges: [Hedge; 2],
     ) -> Result<Vec<u8>, KeySetError> {
         let address_key = SigningKey::from_key_material(
-            SigAlg::Ed25519Legacy,
+            SigAlg::FROZEN_FORMATS,
             KeyPurpose::Objects,
             address_key_seed,
         )
