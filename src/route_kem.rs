@@ -161,6 +161,7 @@ mod tests {
             exit_ids_hex: vec![ExitId::from_bytes([1; 16])],
             kem_signature: None,
             kem_key_envelope: None,
+            kem_keys: Vec::new(),
         }
     }
 

@@ -137,10 +137,11 @@ pub enum ValidationError {
     /// (wrong scheme, userinfo, non-ASCII, whitespace, or over the cap).
     #[error("invalid announcement CTA url: {0}")]
     InvalidCtaUrl(String),
-    /// A sealed-to-API blob is not exactly [`SEALED_TO_API_LEN`] bytes of
-    /// base64url without padding. Carries nothing of the input: a blob is
-    /// an anchor handle, and doc 107 keeps it out of every log.
-    #[error("invalid sealed blob: expected {SEALED_TO_API_LEN} bytes as base64url without padding")]
+    /// A sealed-to-API blob is not a `v1` or `v2` sealed blob in base64url
+    /// without padding ([`sealed_to_api_version`]). Carries nothing of the
+    /// input: a blob is an anchor handle, and doc 107 keeps it out of every
+    /// log.
+    #[error("invalid sealed blob: expected a v1 or v2 sealed blob as base64url without padding")]
     InvalidSealedToApi,
     /// A device id is not exactly [`DEVICE_ID_LEN`] bytes of base64url
     /// without padding.
@@ -4358,24 +4359,79 @@ impl fmt::Debug for SessionCloseRequest {
 /// 6.3).
 pub const SEALED_TO_API_LEN: usize = 81;
 
-/// A `SealedToApi` blob (the anchor secret HPKE-sealed to the API route KEM
-/// key), carried in JSON as base64url without padding. Only its length is
-/// checked here; the API opens it.
+/// Length of the header of a route admission `v2` blob: the
+/// [`warrenguard_suite::KemSuite`] id (u16 big-endian) and the `key_id`.
+const SEALED_TO_API_V2_HEADER_LEN: usize = 3;
+
+/// Length of the anchor secret sealed with its tag, after the KEM
+/// ciphertext of a `v2` blob.
+const SEALED_SECRET_LEN: usize = 48;
+
+/// Length of a route admission `v2` blob sealed under `suite`: the header,
+/// the suite's KEM ciphertext and the sealed anchor secret
+/// (`vectors/route_admission_v2.json`).
+#[must_use]
+pub const fn sealed_to_api_v2_len(suite: warrenguard_suite::KemSuite) -> usize {
+    SEALED_TO_API_V2_HEADER_LEN + suite.ciphertext_len() + SEALED_SECRET_LEN
+}
+
+/// The route admission version a sealed blob of `bytes` carries, read from
+/// its shape: exactly [`SEALED_TO_API_LEN`] bytes is the frozen `v1` blob,
+/// which names no suite; any other blob is `v2` and must open with the id of
+/// a post-quantum suite of the registry followed by exactly as many bytes as
+/// that suite seals to. `None` for anything else.
+#[must_use]
+pub fn sealed_to_api_version(bytes: &[u8]) -> Option<u32> {
+    use warrenguard_suite::KemSuite;
+    if bytes.len() == SEALED_TO_API_LEN {
+        return Some(1);
+    }
+    let id = u16::from_be_bytes([*bytes.first()?, *bytes.get(1)?]);
+    // The classical suite has its frozen `v1` form and never a `v2` one.
+    let suite = KemSuite::try_from(id)
+        .ok()
+        .filter(|s| *s != KemSuite::Dhkem)?;
+    (bytes.len() == sealed_to_api_v2_len(suite)).then_some(2)
+}
+
+/// A sealed route blob (the anchor secret sealed to the API route KEM key):
+/// the `v1` `SealedToApi` blob or a route admission `v2` blob, carried in
+/// JSON as base64url without padding. Only its shape is checked here
+/// ([`sealed_to_api_version`]); the API opens it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct SealedToApiBlob([u8; SEALED_TO_API_LEN]);
+pub struct SealedToApiBlob(Vec<u8>);
 
 impl SealedToApiBlob {
-    /// Wraps the raw encoding of a sealed blob.
+    /// Wraps the raw encoding of a `v1` sealed blob.
     #[must_use]
-    pub const fn from_bytes(bytes: [u8; SEALED_TO_API_LEN]) -> Self {
-        Self(bytes)
+    pub fn from_bytes(bytes: [u8; SEALED_TO_API_LEN]) -> Self {
+        Self(bytes.to_vec())
+    }
+
+    /// Wraps the raw encoding of a sealed blob of either version.
+    ///
+    /// # Errors
+    ///
+    /// [`ValidationError::InvalidSealedToApi`] when `bytes` has the shape of
+    /// neither version.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, ValidationError> {
+        sealed_to_api_version(bytes)
+            .map(|_| Self(bytes.to_vec()))
+            .ok_or(ValidationError::InvalidSealedToApi)
     }
 
     /// The raw encoding, for the API to open.
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; SEALED_TO_API_LEN] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// The route admission version of the blob, `1` or `2`.
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        // Every constructor checked the shape.
+        sealed_to_api_version(&self.0).unwrap_or(1)
     }
 }
 
@@ -4386,9 +4442,7 @@ impl TryFrom<String> for SealedToApiBlob {
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(s.as_bytes())
             .map_err(|_| ValidationError::InvalidSealedToApi)?;
-        <[u8; SEALED_TO_API_LEN]>::try_from(bytes.as_slice())
-            .map(Self)
-            .map_err(|_| ValidationError::InvalidSealedToApi)
+        Self::from_slice(&bytes)
     }
 }
 
@@ -4943,7 +4997,40 @@ pub struct RouteAdmissionInfo {
     /// [`Self::kem_signature`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kem_key_envelope: Option<crate::envelope::SignedEnvelope>,
+    /// The route KEM keys of later route admission versions, each vouched
+    /// for by its own envelope ([`crate::route_kem_v2::verify_key`]). The
+    /// block's own key above stays the frozen `v1` key, so a client that
+    /// knows only `v1` reads this block as before and ignores the list.
+    /// Empty from a server that predates it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kem_keys: Vec<RouteKemKey>,
 }
+
+/// A route KEM key of route admission version [`Self::version`], served in
+/// [`RouteAdmissionInfo::kem_keys`]. A client seals to the entry of the
+/// highest version it implements whose envelope verifies, and to the `v1`
+/// key of the block when none does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteKemKey {
+    /// The route admission version of every blob sealed to this key
+    /// ([`ROUTE_ADMISSION_VERSION_V2`] for the post-quantum key).
+    pub version: u32,
+    /// `key_id` of the key, carried in every blob sealed to it.
+    pub kem_key_id: u8,
+    /// The public key, lowercase hex. Its length and validity are checked by
+    /// the client against the suite the version names, not here.
+    pub kem_pubkey_hex: String,
+    /// The server anchor's envelope over the key, schema
+    /// [`crate::envelope::schema::ROUTE_KEM_KEY_V2`]. Without it the key is
+    /// not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_key_envelope: Option<crate::envelope::SignedEnvelope>,
+}
+
+/// Route admission version of the post-quantum route KEM key: blobs sealed
+/// with [`warrenguard_suite::KemSuite::XWing768`], a suite id in their
+/// header.
+pub const ROUTE_ADMISSION_VERSION_V2: u32 = 2;
 
 /// The API's Ed25519 signature over the route KEM key of a
 /// [`RouteAdmissionInfo`], made and checked by [`crate::route_kem`].

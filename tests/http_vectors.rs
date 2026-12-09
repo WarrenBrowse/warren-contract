@@ -1174,6 +1174,7 @@ fn route_admission_info() -> RouteAdmissionInfo {
         ],
         kem_signature: None,
         kem_key_envelope: None,
+        kem_keys: Vec::new(),
     }
 }
 
@@ -1374,6 +1375,37 @@ fn sealed_to_api_blob_rejects_every_other_shape() {
             !err.to_string().contains(&good_str[..16]),
             "the error must not echo the blob: {err}"
         );
+    }
+}
+
+#[test]
+fn a_v2_sealed_blob_names_a_post_quantum_suite_and_has_its_exact_length() {
+    use warren_contract::dto::sealed_to_api_version;
+    // suite 0x0002 (X-Wing) || key_id || 1120-byte ciphertext || 48-byte
+    // sealed secret (`vectors/route_admission_v2.json`).
+    let mut v2 = vec![0x00, 0x02, 0x01];
+    v2.resize(1171, 0x5d);
+    assert_eq!(sealed_to_api_version(&v2), Some(2));
+    let blob = SealedToApiBlob::from_slice(&v2).unwrap();
+    assert_eq!(blob.version(), 2);
+    let back: SealedToApiBlob = serde_json::from_value(json(&blob)).unwrap();
+    assert_eq!(back.as_bytes(), v2.as_slice());
+    assert_eq!(
+        SealedToApiBlob::from_bytes([7; SEALED_TO_API_LEN]).version(),
+        1
+    );
+
+    let mut short = v2.clone();
+    short.pop();
+    let mut classical = v2.clone();
+    classical[1] = 0x01;
+    let mut reserved = v2.clone();
+    reserved[1] = 0x03;
+    let mut unknown = v2.clone();
+    unknown[0] = 0x7f;
+    for bad in [short, classical, reserved, unknown, vec![0x00, 0x02]] {
+        assert_eq!(sealed_to_api_version(&bad), None);
+        assert!(SealedToApiBlob::from_slice(&bad).is_err());
     }
 }
 

@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 use warrenguard_suite::signature::{Hedge, SigningKey};
 
-use crate::dto::RouteAdmissionInfo;
+use crate::dto::{RouteAdmissionInfo, RouteKemKey};
 use crate::envelope::{EnvelopeError, EnvelopeTrust, SignedEnvelope, schema};
 
 /// The body of a route KEM key envelope.
@@ -59,6 +59,72 @@ fn body_of(info: &RouteAdmissionInfo, valid_until: u64) -> RouteKemKeyV2 {
         kem_pubkey_hex: info.kem_pubkey_hex.as_str().to_owned(),
         valid_until,
     }
+}
+
+fn key_body_of(key: &RouteKemKey, valid_until: u64) -> RouteKemKeyV2 {
+    RouteKemKeyV2 {
+        version: key.version,
+        kem_key_id: key.kem_key_id,
+        kem_pubkey_hex: key.kem_pubkey_hex.clone(),
+        valid_until,
+    }
+}
+
+/// The body [`sign_key`] signs for an entry of
+/// [`RouteAdmissionInfo::kem_keys`], as JSON text: the same body as the
+/// block's own key, its `version` being the entry's route admission version.
+///
+/// # Errors
+///
+/// [`EnvelopeError::Body`], which a body of integers and hex cannot cause.
+pub fn key_envelope_body(key: &RouteKemKey, valid_until: u64) -> Result<String, EnvelopeError> {
+    serde_json::to_string(&key_body_of(key, valid_until)).map_err(EnvelopeError::Body)
+}
+
+/// Sign an entry of [`RouteAdmissionInfo::kem_keys`], as [`sign`] signs the
+/// block's own key. The caller stores the result in
+/// [`RouteKemKey::kem_key_envelope`].
+///
+/// # Errors
+///
+/// [`EnvelopeError::Signing`] if a backend refuses.
+pub fn sign_key(
+    key: &RouteKemKey,
+    signers: &[(&SigningKey, [u8; 32])],
+    valid_until: u64,
+) -> Result<SignedEnvelope, EnvelopeError> {
+    SignedEnvelope::sign_hedged(
+        schema::ROUTE_KEM_KEY_V2,
+        key_envelope_body(key, valid_until)?,
+        signers,
+    )
+}
+
+/// Check that the server anchor in `trust` vouches, at `now_unix_secs`, for
+/// an entry of [`RouteAdmissionInfo::kem_keys`]: its version, key id and key.
+/// An envelope copied from another entry or from the block's own key names
+/// another version or key and vouches for nothing here.
+///
+/// # Errors
+///
+/// [`RouteKemKeyV2Error`]: the client must not seal to this key.
+pub fn verify_key(
+    key: &RouteKemKey,
+    trust: &EnvelopeTrust,
+    now_unix_secs: u64,
+) -> Result<(), RouteKemKeyV2Error> {
+    let envelope = key
+        .kem_key_envelope
+        .as_ref()
+        .ok_or(RouteKemKeyV2Error::Unsigned)?;
+    let body: RouteKemKeyV2 = envelope.open(schema::ROUTE_KEM_KEY_V2, trust)?;
+    if body != key_body_of(key, body.valid_until) {
+        return Err(RouteKemKeyV2Error::KeyMismatch);
+    }
+    if now_unix_secs >= body.valid_until {
+        return Err(RouteKemKeyV2Error::Expired);
+    }
+    Ok(())
 }
 
 /// Sign the route KEM key of `info` with the server's current keys, each
@@ -172,6 +238,7 @@ mod tests {
             exit_ids_hex: vec![ExitId::from_bytes([1; 16])],
             kem_signature: None,
             kem_key_envelope: None,
+            kem_keys: Vec::new(),
         }
     }
 
@@ -179,6 +246,70 @@ mod tests {
         let mut info = info();
         info.kem_key_envelope = Some(sign(&info, &[(key, [7; 32])], valid_until).unwrap());
         info
+    }
+
+    fn v2_key(signer: &SigningKey, valid_until: u64) -> RouteKemKey {
+        let mut key = RouteKemKey {
+            version: crate::dto::ROUTE_ADMISSION_VERSION_V2,
+            kem_key_id: 1,
+            kem_pubkey_hex: "6c".repeat(1216),
+            kem_key_envelope: None,
+        };
+        key.kem_key_envelope = Some(sign_key(&key, &[(signer, [9; 32])], valid_until).unwrap());
+        key
+    }
+
+    #[test]
+    fn a_v2_key_entry_is_vouched_for_by_its_own_envelope_until_it_expires() {
+        let signer = server_key(SigAlg::ANCHOR, 1);
+        let key = v2_key(&signer, NOW + 10);
+        verify_key(&key, &trust(&[&signer]), NOW + 9).unwrap();
+        assert!(matches!(
+            verify_key(&key, &trust(&[&signer]), NOW + 10),
+            Err(RouteKemKeyV2Error::Expired)
+        ));
+        let stranger = server_key(SigAlg::ANCHOR, 2);
+        assert!(matches!(
+            verify_key(&key, &trust(&[&stranger]), NOW),
+            Err(RouteKemKeyV2Error::Envelope(EnvelopeError::Refused(_)))
+        ));
+    }
+
+    #[test]
+    fn an_envelope_moved_between_the_v1_key_and_a_v2_entry_vouches_for_neither() {
+        let signer = server_key(SigAlg::ANCHOR, 1);
+        let mut key = v2_key(&signer, NOW + 10);
+        let mut info = signed(&signer, NOW + 10);
+        std::mem::swap(&mut key.kem_key_envelope, &mut info.kem_key_envelope);
+        assert!(matches!(
+            verify_key(&key, &trust(&[&signer]), NOW),
+            Err(RouteKemKeyV2Error::KeyMismatch)
+        ));
+        assert!(matches!(
+            verify(&info, &trust(&[&signer]), NOW),
+            Err(RouteKemKeyV2Error::KeyMismatch)
+        ));
+        let mut downgraded = v2_key(&signer, NOW + 10);
+        downgraded.version = ROUTE_ADMISSION_VERSION;
+        assert!(matches!(
+            verify_key(&downgraded, &trust(&[&signer]), NOW),
+            Err(RouteKemKeyV2Error::KeyMismatch)
+        ));
+    }
+
+    #[test]
+    fn the_v2_keys_travel_beside_the_v1_key_and_an_older_block_reads_without_them() {
+        let signer = server_key(SigAlg::ANCHOR, 1);
+        let mut info = signed(&signer, NOW + 10);
+        info.kem_keys.push(v2_key(&signer, NOW + 10));
+        let wire = serde_json::to_string(&info).unwrap();
+        let back: RouteAdmissionInfo = serde_json::from_str(&wire).unwrap();
+        verify(&back, &trust(&[&signer]), NOW).unwrap();
+        verify_key(&back.kem_keys[0], &trust(&[&signer]), NOW).unwrap();
+        let older = serde_json::to_value(signed(&signer, NOW + 10)).unwrap();
+        assert!(older.get("kem_keys").is_none());
+        let read: RouteAdmissionInfo = serde_json::from_value(older).unwrap();
+        assert!(read.kem_keys.is_empty());
     }
 
     #[test]
