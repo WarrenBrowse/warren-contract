@@ -17,9 +17,8 @@
 //! (plan rule R3) by the keys of a [`ReleaseAnchor`] in place of the single
 //! Ed25519 signature. A reader dispatches on `version` alone and never reads
 //! a `/2` as a `/1`; [`ReleaseAcceptance`] says whether the frozen `/1` form
-//! is still accepted beside it. The wclaude update manifest `/2` is signed
-//! the same way, its set detached ([`verify_wclaude_manifest`]). The golden
-//! vector `vectors/release_manifest_v2.json` pins both.
+//! is still accepted beside it. The golden vector
+//! `vectors/release_manifest_v2.json` pins it.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -262,9 +261,6 @@ pub const RELEASE_MANIFEST_V2_VERSION: u32 = 2;
 
 /// The domain the body of a `/2` exit release manifest opens with.
 const EXIT_RELEASE_DOMAIN: &[u8] = b"warren/exit-release-manifest/v2\n";
-
-/// The domain the body of a wclaude update manifest `/2` opens with.
-const WCLAUDE_MANIFEST_DOMAIN: &[u8] = b"warren/wclaude-update-manifest/v2\n";
 
 /// Signed release manifest `/2`: the `/1` fields without the Ed25519 signer,
 /// and a signature set over the domain-separated canonical preimage.
@@ -646,62 +642,6 @@ pub fn sign_release_manifest_v2(
     };
     manifest.signatures = sign_entries(&v2_body(&manifest), signers)?;
     Ok(manifest)
-}
-
-/// Why a wclaude update manifest `/2` is refused.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum WclaudeManifestError {
-    /// The detached set is not a JSON array of entries.
-    #[error("invalid wclaude manifest signature set: {0}")]
-    Json(#[from] serde_json::Error),
-    /// A set entry without a suite, or with a key id or signature that is
-    /// not hex.
-    #[error("malformed wclaude manifest signature set")]
-    MalformedSignatures,
-    /// The set leaves a clause of the release policy uncovered.
-    #[error("wclaude manifest signature set refused: {0}")]
-    Uncovered(SetRefusal),
-}
-
-fn wclaude_body(manifest: &[u8]) -> Vec<u8> {
-    let mut body = WCLAUDE_MANIFEST_DOMAIN.to_vec();
-    body.extend_from_slice(manifest);
-    body
-}
-
-/// Verifies the detached signature set of a wclaude update manifest `/2`
-/// over the manifest bytes as served. The manifest's own fields are the
-/// launcher's to read once this holds.
-///
-/// # Errors
-///
-/// See [`WclaudeManifestError`]; every variant refuses the manifest.
-pub fn verify_wclaude_manifest(
-    manifest: &[u8],
-    sigset_json: &str,
-    keys: &[AnchorKey],
-) -> Result<(), WclaudeManifestError> {
-    let entries: Vec<JsonSetEntry> = serde_json::from_str(sigset_json)?;
-    verify_set(keys, &wclaude_body(manifest), &entries).map_err(|e| match e {
-        SetCheckError::Malformed => WclaudeManifestError::MalformedSignatures,
-        SetCheckError::Uncovered(refusal) => WclaudeManifestError::Uncovered(refusal),
-    })
-}
-
-/// Signs a wclaude update manifest `/2` and returns its detached set as the
-/// JSON array the channel serves beside it.
-///
-/// # Errors
-///
-/// [`SignerError::Key`] if a signer produced no signature.
-pub fn sign_wclaude_manifest(
-    manifest: &[u8],
-    signers: &[(&SetSigningKey, Hedge)],
-) -> Result<String, SignerError> {
-    let entries = sign_entries(&wclaude_body(manifest), signers)?;
-    // Infallible: a list of string triples always serializes.
-    Ok(serde_json::to_string(&entries).unwrap_or_default())
 }
 
 /// Why an anchor file is refused.

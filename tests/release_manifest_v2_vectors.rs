@@ -1,15 +1,15 @@
 //! Replays `vectors/release_manifest_v2.json`: the exit release manifest `/2`
-//! beside its frozen `/1` form under both modes of a verifier, and the
-//! wclaude update manifest `/2` with its detached signature set. The signer
-//! of each reproduces the vector's signature byte for byte from its seed and
-//! hedging bytes.
+//! beside its frozen `/1` form under both modes of a verifier. The signer
+//! reproduces the vector's signature byte for byte from its seed and hedging
+//! bytes. The vector's `wclaude_update` section is not replayed: wclaude is
+//! deprecated and nothing verifies its manifest any more.
 
 use serde_json::Value;
 use warren_contract::dto::{AdminCreateReleaseRequest, RegisterExitResponse};
 use warren_contract::release::{
     ReleaseAcceptance, ReleaseAnchor, ReleaseError, ReleaseManifest, ReleaseTerms, SignerError,
-    WclaudeManifestError, parse_anchor_file, release_signing_key, sign_release_manifest_v2,
-    sign_wclaude_manifest, verify_release_manifest_under, verify_wclaude_manifest,
+    parse_anchor_file, release_signing_key, sign_release_manifest_v2,
+    verify_release_manifest_under,
 };
 use warrenguard_suite::signature::{AnchorKey, HolderSeed, KeyPurpose, SigningKey};
 
@@ -151,48 +151,6 @@ fn the_exit_release_signer_reproduces_the_vector_signature() {
         manifest.signatures[0].sig_hex,
         section["signature_hex"].as_str().expect("sig")
     );
-}
-
-#[test]
-fn every_wclaude_manifest_case_returns_its_verdict() {
-    let v = vector();
-    let section = &v["wclaude_update"];
-    let keys = anchor_keys(&section["anchor"]);
-    for case in section["cases"].as_array().expect("cases") {
-        let name = case["name"].as_str().expect("name");
-        let manifest = hex::decode(case["manifest_hex"].as_str().expect("hex")).expect("hex");
-        let got =
-            verify_wclaude_manifest(&manifest, case["sigset_json"].as_str().expect("set"), &keys);
-        let want = &case["verdict"];
-        match got {
-            Ok(()) => assert_eq!(want, "accepted", "{name}"),
-            Err(error) => {
-                let (kind, reason) = match &error {
-                    WclaudeManifestError::Json(_) => ("invalid_json", None),
-                    WclaudeManifestError::MalformedSignatures => ("malformed_signatures", None),
-                    WclaudeManifestError::Uncovered(r) => ("uncovered", Some(r.to_string())),
-                    _ => ("unexpected", None),
-                };
-                assert_eq!(want["refused"], kind, "{name}: {error}");
-                assert_eq!(
-                    want.get("reason").and_then(Value::as_str),
-                    reason.as_deref(),
-                    "{name}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn the_wclaude_manifest_signer_reproduces_the_vector_signature() {
-    let v = vector();
-    let section = &v["wclaude_update"];
-    let (key, rnd) = signer(section, "wclaude_manifest_signer");
-    let case = &section["cases"][0];
-    let manifest = hex::decode(case["manifest_hex"].as_str().expect("hex")).expect("hex");
-    let set = sign_wclaude_manifest(&manifest, &[(&key, rnd)]).expect("sign");
-    assert_eq!(set, case["sigset_json"].as_str().expect("set"));
 }
 
 #[test]
