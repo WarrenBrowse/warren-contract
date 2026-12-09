@@ -13,7 +13,7 @@
 //! The layout is frozen by `vectors/route_kem_signature_v2.json`.
 
 use serde::{Deserialize, Serialize};
-use warrenguard_suite::signature::SigningKey;
+use warrenguard_suite::signature::{Hedge, SigningKey};
 
 use crate::dto::RouteAdmissionInfo;
 use crate::envelope::{EnvelopeError, EnvelopeTrust, SignedEnvelope, schema};
@@ -71,7 +71,7 @@ fn body_of(info: &RouteAdmissionInfo, valid_until: u64) -> RouteKemKeyV2 {
 /// [`EnvelopeError::Signing`] if a backend refuses.
 pub fn sign(
     info: &RouteAdmissionInfo,
-    signers: &[(&SigningKey, [u8; 32])],
+    signers: &[(&SigningKey, Hedge)],
     valid_until: u64,
 ) -> Result<SignedEnvelope, EnvelopeError> {
     SignedEnvelope::sign_hedged(

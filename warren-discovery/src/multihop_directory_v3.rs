@@ -44,7 +44,7 @@ use warrenguard_multihop::directory_chain_v3::{
     node_list_v3_payload, operational_cert_v3_payload, sign_v3_payload, typed_public_key,
     verify_operational_cert_v3,
 };
-use warrenguard_suite::signature::{JsonSetEntry, KeyPurpose, SignatureSet, SigningKey};
+use warrenguard_suite::signature::{Hedge, JsonSetEntry, KeyPurpose, SignatureSet, SigningKey};
 
 use crate::envelope::sign_envelope;
 use crate::multihop_directory::{
@@ -449,15 +449,15 @@ pub fn mint_chain_v3(
     nodes: &[NodeEntry],
     node_extras: Vec<NodeExtrasV3>,
     legacy_operational: &ed25519_dalek::VerifyingKey,
-    root: &[(&SigningKey, [u8; 32])],
-    operational: &[(&SigningKey, [u8; 32])],
+    root: &[(&SigningKey, Hedge)],
+    operational: &[(&SigningKey, Hedge)],
 ) -> Result<DirectoryChainV3, DirectoryV3Error> {
     let mut keys: Vec<TypedKey> = operational
         .iter()
         .map(|(key, _)| typed_public_key(key))
         .collect();
     keys.push(TypedKey {
-        id: warrenguard_suite::SigAlg::Ed25519Legacy.id(),
+        id: warrenguard_suite::SigAlg::FROZEN_FORMATS.id(),
         public_key: legacy_operational.as_bytes().to_vec(),
     });
     let certificate = sign_v3_payload(&operational_cert_v3_payload(&keys), root)?;

@@ -18,9 +18,9 @@ pub use warren_contract::envelope::{
     ENVELOPE_DOMAIN, EnvelopeError, EnvelopeTrust, MAX_ENVELOPE_LEN, SignedEnvelope,
     envelope_message, schema, verify_document,
 };
-use warrenguard_suite::signature::SigningKey;
+use warrenguard_suite::signature::{Hedge, SigningKey};
 
-/// Sign `body` as a document of `schema`, each signer with 32 fresh hedging
+/// Sign `body` as a document of `schema`, each signer with fresh hedging
 /// bytes.
 ///
 /// # Errors
@@ -31,7 +31,7 @@ pub fn sign_envelope(
     body: String,
     signers: &[&SigningKey],
 ) -> Result<SignedEnvelope, EnvelopeError> {
-    let hedged: Vec<(&SigningKey, [u8; 32])> =
+    let hedged: Vec<(&SigningKey, Hedge)> =
         signers.iter().map(|key| (*key, rand::random())).collect();
     SignedEnvelope::sign_hedged(schema, body, &hedged)
 }

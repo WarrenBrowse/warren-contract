@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use warrenguard_suite::PolicyRow;
 use warrenguard_suite::signature::{
-    JsonSetEntry, KeyError, SetRefusal, SignatureSet, SigningKey, TrustAnchor,
+    Hedge, JsonSetEntry, KeyError, SetRefusal, SignatureSet, SigningKey, TrustAnchor,
 };
 
 use crate::product::{AnchorTable, AnchorTableError};
@@ -166,7 +166,7 @@ impl SignedEnvelope {
     pub fn sign_hedged(
         schema: &str,
         body: String,
-        signers: &[(&SigningKey, [u8; 32])],
+        signers: &[(&SigningKey, Hedge)],
     ) -> Result<Self, EnvelopeError> {
         let message = envelope_message(schema, &body);
         let mut set = SignatureSet::default();
