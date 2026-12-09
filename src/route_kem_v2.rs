@@ -90,7 +90,7 @@ pub fn key_envelope_body(key: &RouteKemKey, valid_until: u64) -> Result<String, 
 /// [`EnvelopeError::Signing`] if a backend refuses.
 pub fn sign_key(
     key: &RouteKemKey,
-    signers: &[(&SigningKey, [u8; 32])],
+    signers: &[(&SigningKey, Hedge)],
     valid_until: u64,
 ) -> Result<SignedEnvelope, EnvelopeError> {
     SignedEnvelope::sign_hedged(
