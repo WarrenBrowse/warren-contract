@@ -24,6 +24,9 @@
 //!   entitlement envelope carried in the NAT-PMP credential trailer.
 //! - [`route_kem`]: the API's signature over the route KEM key it serves in
 //!   the session token directory.
+//! - [`v3_read`]: what a client needs to read the `/v3` signed documents,
+//!   the `404`-only fallback rule and the anchor it follows through its
+//!   succession chain.
 //!
 //! The `warren-discovery` workspace member (crate `warren-discovery-core`)
 //! carries the signed relay list / roster / multi-hop directory formats and
@@ -45,6 +48,7 @@ pub mod release;
 pub mod route_kem;
 pub mod route_kem_v2;
 pub mod ss58;
+pub mod v3_read;
 
 /// Redacts an untrusted input for error display: at most the first 8
 /// chars, then an ellipsis. No-log discipline: a value that failed

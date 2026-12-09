@@ -40,7 +40,14 @@ that compiles on both sides can still break the wire.
   once per clone; CI checks the submodule out with the repo.
 - **No product policy, no control-plane logic, no I/O.** This crate describes the
   contract; it does not decide anything. Anything that makes a decision belongs in
-  `warren-core` (server side) or in the SDK (client side).
+  `warren-core` (server side) or in the SDK (client side). One kind of rule is
+  the exception: a pure, I/O-free rule that the backend and every client must
+  apply identically, because it is part of what the wire means. The
+  anti-censorship attempt order (`fallback`), the kill-switch matrix
+  (`killswitch`) and the `/v3` read rules (`v3_read`: the `404`-only fallback
+  and the anchor follower) live here for that reason; the exit applies the
+  `/v3` rules too and never depends on the SDK. Keep each one pure and keep the
+  HTTP glue in the consumer.
 - **No dependency beyond the `warrenguard` engine crates and crates.io.** A
   path-dep into a consumer would invert the layering and break the standalone
   build that enforces it.
