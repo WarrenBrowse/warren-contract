@@ -485,6 +485,65 @@ fn the_v2_revocation_is_the_vectors() {
 }
 
 #[derive(Deserialize)]
+struct RevocationV2History {
+    schema: String,
+    account: KeySetJson,
+    device_id: String,
+    succession_hex: String,
+    statement_json: String,
+    refusal_json: String,
+    cases: Vec<RevocationCase>,
+}
+
+#[test]
+fn the_v2_revocation_after_a_succession_is_the_vectors() {
+    let v: RevocationV2History = read("device_revocation_v2_history.json");
+    assert_eq!(v.schema, "device_revocation_v2_history/1");
+    let account = key_set(&v.account);
+    let statement: DeviceRevocationV2 = serde_json::from_str(&v.statement_json).expect("parses");
+    assert_eq!(statement.key_history, vec![v.succession_hex.clone()]);
+    assert_eq!(
+        serde_json::to_string(&statement).expect("serializes"),
+        v.statement_json
+    );
+    let refusal = IssuanceRefusal::DeviceRevoked {
+        revocation: None,
+        revocation_v2: Some(statement),
+    };
+    assert_eq!(
+        serde_json::to_string(&refusal).expect("serializes"),
+        v.refusal_json
+    );
+    assert_eq!(
+        verify_refusal_v2(&refusal, &account, &device(&v.device_id)),
+        Ok(())
+    );
+    assert_eq!(v.cases.len(), 6);
+    for case in v.cases {
+        let statement: DeviceRevocationV2 =
+            serde_json::from_str(&case.statement_json).expect(&case.name);
+        let got = verify_v2(
+            &statement,
+            &key_set(&case.key_set),
+            &device(&case.device_id),
+        )
+        .map_err(|error| match error {
+            warren_contract::device_revocation::DeviceRevocationError::Malformed => "malformed",
+            warren_contract::device_revocation::DeviceRevocationError::BadSignature => {
+                "bad_signature"
+            }
+            other => panic!("{}: unexpected {other:?}", case.name),
+        });
+        let want = if case.verdict == "valid" {
+            Ok(())
+        } else {
+            Err(case.refusal.as_deref().expect("a refusal"))
+        };
+        assert_eq!(got, want, "{}", case.name);
+    }
+}
+
+#[derive(Deserialize)]
 struct ForumV3 {
     schema: String,
     login: ForumLogin,
