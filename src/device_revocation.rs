@@ -186,17 +186,22 @@ pub fn sign_v2(
     Ok(crate::dto::DeviceRevocationV2 {
         revoked_at_unix_secs,
         signatures: set.to_json_entries(),
+        key_history: Vec::new(),
     })
 }
 
 /// Check that the account's key set signed the `/v2` revocation of
-/// `device_id`: the API runs it against the account's registered set, the
-/// revoked device against the set its own seed derives.
+/// `device_id`, against the generation that signed it: the API runs it
+/// against the account's registered set, the revoked device against the
+/// set its own seed derives, and both walk the statement's
+/// [`key_history`](crate::dto::DeviceRevocationV2::key_history) forward
+/// from the generation they hold ([`key_set_that_signed`]).
 ///
 /// # Errors
 ///
-/// [`DeviceRevocationError::Malformed`] for a set that does not decode,
-/// [`DeviceRevocationError::BadSignature`] otherwise.
+/// [`DeviceRevocationError::Malformed`] for a set or a history entry that
+/// does not decode, [`DeviceRevocationError::BadSignature`] for a history
+/// the account did not sign or a statement its set does not cover.
 pub fn verify_v2(
     statement: &crate::dto::DeviceRevocationV2,
     keys: &crate::account_keys::KeySet,
@@ -204,11 +209,46 @@ pub fn verify_v2(
 ) -> Result<(), DeviceRevocationError> {
     let set = warrenguard_suite::signature::SignatureSet::from_json_entries(&statement.signatures)
         .map_err(|_| DeviceRevocationError::Malformed)?;
-    keys.verify_object(
-        &signed_message_v2(keys.address(), device_id, statement.revoked_at_unix_secs),
-        &set,
-    )
-    .map_err(|_| DeviceRevocationError::BadSignature)
+    let signer = key_set_that_signed(keys, &statement.key_history)?;
+    signer
+        .verify_object(
+            &signed_message_v2(signer.address(), device_id, statement.revoked_at_unix_secs),
+            &set,
+        )
+        .map_err(|_| DeviceRevocationError::BadSignature)
+}
+
+/// The key set `history` leads to from `keys`: each signed succession
+/// statement (hex) of a generation above the one reached so far is applied
+/// under the holder's succession row, so for an account only the composite
+/// and the anchor together move it; the generations already held are
+/// skipped.
+///
+/// # Errors
+///
+/// [`DeviceRevocationError::Malformed`] for an entry that does not decode,
+/// [`DeviceRevocationError::BadSignature`] for one the chain refuses.
+pub fn key_set_that_signed(
+    keys: &crate::account_keys::KeySet,
+    history: &[String],
+) -> Result<crate::account_keys::KeySet, DeviceRevocationError> {
+    use warrenguard_suite::signature::{SignedSuccession, SuccessionStatement};
+
+    let mut reached = keys.clone();
+    for entry in history {
+        let signed = hex::decode(entry).map_err(|_| DeviceRevocationError::Malformed)?;
+        let generation = SignedSuccession::decode(&signed)
+            .and_then(|succession| SuccessionStatement::decode(succession.statement_bytes()))
+            .map_err(|_| DeviceRevocationError::Malformed)?
+            .generation;
+        if generation <= reached.generation() {
+            continue;
+        }
+        reached = reached
+            .apply_succession(&signed)
+            .map_err(|_| DeviceRevocationError::BadSignature)?;
+    }
+    Ok(reached)
 }
 
 /// What the device `device_id` of the account whose key set is `keys` may
@@ -280,5 +320,167 @@ mod tests {
             ),
             Err(DeviceRevocationError::BadSignature)
         );
+    }
+
+    mod key_history {
+        use warrenguard_suite::signature::{
+            HolderSeed, SignedSuccession, SigningKey as SuiteKey, SuccessionStatement,
+        };
+
+        use super::super::{DeviceRevocationError, sign_v2, verify_v2};
+        use crate::account_keys::{HolderKeys, KeyHolder, KeySet};
+        use crate::dto::{DEVICE_ID_LEN, DeviceId};
+        use crate::ss58::AccountAddress;
+
+        const ADDRESS: AccountAddress = AccountAddress::Legacy([5; 32]);
+        const REVOKED_AT: u64 = 1_794_960_000;
+
+        struct Account {
+            first: KeySet,
+            anchor: SuiteKey,
+            first_login: HolderKeys,
+            second_login: HolderKeys,
+        }
+
+        fn login(byte: u8) -> HolderKeys {
+            HolderKeys::derive(KeyHolder::Account, &HolderSeed::from_bytes([byte; 32]))
+                .expect("login key")
+        }
+
+        /// An account at generation 1, its seed's login key and anchor, and
+        /// the login key a succession hands generation 2.
+        fn account() -> Account {
+            let anchor = HolderKeys::derive_account_anchor(&HolderSeed::from_bytes([1; 32]))
+                .expect("anchor");
+            let first_login = login(1);
+            let statement = SuccessionStatement {
+                subject: ADDRESS.id().to_vec(),
+                generation: 1,
+                keys: first_login
+                    .key_set(Some(anchor.public_key()))
+                    .expect("key set"),
+            };
+            let first = KeySet::from_stored(KeyHolder::Account, ADDRESS, &statement.encode())
+                .expect("stored set");
+            Account {
+                first,
+                anchor,
+                first_login,
+                second_login: login(2),
+            }
+        }
+
+        /// The signed succession of `account` to generation 2, by `signers`.
+        fn succession(account: &Account, signers: &[&SuiteKey]) -> Vec<u8> {
+            let statement = SuccessionStatement {
+                subject: ADDRESS.id().to_vec(),
+                generation: 2,
+                keys: account
+                    .second_login
+                    .key_set(Some(account.anchor.public_key()))
+                    .expect("key set"),
+            };
+            let signers: Vec<_> = signers.iter().map(|key| (*key, [7; 32])).collect();
+            SignedSuccession::sign(&statement, &signers)
+                .expect("signed succession")
+                .encode()
+        }
+
+        fn device() -> DeviceId {
+            DeviceId::from_bytes([3; DEVICE_ID_LEN])
+        }
+
+        #[test]
+        fn a_revocation_signed_after_a_succession_verifies_on_the_revoked_device() {
+            let account = account();
+            let succession = succession(&account, &[account.first_login.login(), &account.anchor]);
+            let mut statement = sign_v2(
+                account.second_login.login(),
+                &ADDRESS,
+                &device(),
+                REVOKED_AT,
+                &[9; 32],
+            )
+            .expect("signed");
+            statement.key_history = vec![hex::encode(&succession)];
+            // The revoked device holds generation 1, the set its seed derives.
+            assert_eq!(verify_v2(&statement, &account.first, &device()), Ok(()));
+            // The API, already at generation 2, skips what it holds.
+            let second = account
+                .first
+                .apply_succession(&succession)
+                .expect("generation 2");
+            assert_eq!(verify_v2(&statement, &second, &device()), Ok(()));
+        }
+
+        #[test]
+        fn a_revocation_signed_after_a_succession_without_its_history_is_refused() {
+            let account = account();
+            let statement = sign_v2(
+                account.second_login.login(),
+                &ADDRESS,
+                &device(),
+                REVOKED_AT,
+                &[9; 32],
+            )
+            .expect("signed");
+            assert_eq!(
+                verify_v2(&statement, &account.first, &device()),
+                Err(DeviceRevocationError::BadSignature)
+            );
+        }
+
+        #[test]
+        fn a_key_history_the_anchor_did_not_sign_is_refused() {
+            let account = account();
+            let forged = succession(&account, &[account.first_login.login()]);
+            let mut statement = sign_v2(
+                account.second_login.login(),
+                &ADDRESS,
+                &device(),
+                REVOKED_AT,
+                &[9; 32],
+            )
+            .expect("signed");
+            statement.key_history = vec![hex::encode(&forged)];
+            assert_eq!(
+                verify_v2(&statement, &account.first, &device()),
+                Err(DeviceRevocationError::BadSignature)
+            );
+        }
+
+        #[test]
+        fn a_key_history_entry_that_does_not_decode_is_malformed() {
+            let account = account();
+            let mut statement = sign_v2(
+                account.first_login.login(),
+                &ADDRESS,
+                &device(),
+                REVOKED_AT,
+                &[9; 32],
+            )
+            .expect("signed");
+            statement.key_history = vec!["zz".to_owned()];
+            assert_eq!(
+                verify_v2(&statement, &account.first, &device()),
+                Err(DeviceRevocationError::Malformed)
+            );
+        }
+
+        #[test]
+        fn a_revocation_without_a_history_keeps_its_wire_form() {
+            let account = account();
+            let statement = sign_v2(
+                account.first_login.login(),
+                &ADDRESS,
+                &device(),
+                REVOKED_AT,
+                &[9; 32],
+            )
+            .expect("signed");
+            let json = serde_json::to_value(&statement).expect("json");
+            assert!(json.get("key_history").is_none());
+            assert_eq!(verify_v2(&statement, &account.first, &device()), Ok(()));
+        }
     }
 }

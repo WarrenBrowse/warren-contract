@@ -4883,6 +4883,16 @@ pub struct DeviceRevocationV2 {
     pub revoked_at_unix_secs: u64,
     /// The signature set of the account's login key.
     pub signatures: Vec<warrenguard_suite::signature::JsonSetEntry>,
+    /// The account's key history up to the generation that signed: the
+    /// signed succession statements of generations 2 to that one, hex, in
+    /// order. Empty, and absent on the wire, for a revocation signed at
+    /// generation 1. The API attaches it; a verifier holding an earlier
+    /// generation (the revoked device holds the generation 1 its seed
+    /// derives) walks it before verifying, see
+    /// [`crate::device_revocation::verify_v2`]. Frozen by
+    /// `vectors/device_revocation_v2_history.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_history: Vec<String>,
 }
 
 /// `POST /v1/tokens/issue` response body (always HTTP 200; per-epoch outcome
