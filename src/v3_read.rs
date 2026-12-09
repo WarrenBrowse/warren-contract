@@ -180,42 +180,155 @@ fn is_document_route(route: &str) -> bool {
 /// sequence front the same API and share one set. A client that can switch
 /// between APIs (prod, beta, a development override) keeps one set per API,
 /// or a mark of one would refuse a `404` of the other.
+///
+/// # Every route marked
+///
+/// A store whose marks cannot be read (damaged, of another shape, empty,
+/// unreadable) heals to [`Self::all`]: every `/v3` document route counts as
+/// marked, so a `404` on any of them is refused, and no succession route is
+/// marked. Read as no mark, such a store would give back the legacy reads of
+/// every route it had marked; read as every route marked, it loses none,
+/// and a mark another process wrote is never dropped by the rewrite. The
+/// client keeps reading: no client release reads `/v3` before its channel's
+/// API serves it, so every route answers. A store that healed rewrites its
+/// marks whole in this form and logs one warning, with no path and none of
+/// the bytes it read. Nothing in the client clears it.
+///
+/// Its persisted form is the JSON object `{"all_routes_marked":true}`, with
+/// no other key, in place of the JSON array of route paths
+/// ([`Self::persisted_value`]). A reader takes exactly these two shapes and
+/// reads any other as damage ([`Self::from_persisted_value`]). The form is
+/// an object so that a reader that knows the route list alone fails to
+/// parse it: read as one unknown route in a list, it would let every real
+/// route fall back. What such a reader does next is its own: one that
+/// refuses a marks store it cannot parse stays closed, one that reads it as
+/// no mark falls back as it does on any damaged store, and overwrites the
+/// form with its own list at its next mark.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct V3Seen {
     routes: BTreeSet<String>,
+    /// Every document route marked: [`Self::all`]. `routes` is then empty.
+    all: bool,
 }
 
+/// The one key of the persisted form of [`V3Seen::all`], whose value is
+/// `true`: `{"all_routes_marked":true}`.
+pub const ALL_ROUTES_MARKED: &str = "all_routes_marked";
+
 impl V3Seen {
-    /// No route seen: the state of a client that persists none yet, and of
-    /// one whose persisted marks cannot be read.
+    /// No route seen: the state of a client that persists none yet.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Whether this client has verified a document from `route`.
+    /// Every `/v3` document route marked, and no succession route: what a
+    /// store whose marks cannot be read heals to.
+    #[must_use]
+    pub fn all() -> Self {
+        Self {
+            routes: BTreeSet::new(),
+            all: true,
+        }
+    }
+
+    /// Whether every document route is marked ([`Self::all`]).
+    #[must_use]
+    pub const fn is_all(&self) -> bool {
+        self.all
+    }
+
+    /// Whether this client has verified a document from `route`, or holds
+    /// every route marked and `route` is a document route.
     #[must_use]
     pub fn is_seen(&self, route: &str) -> bool {
+        if self.all {
+            return is_document_route(route);
+        }
         self.routes.contains(route)
     }
 
-    /// The form a client persists, where it already persists state (app
-    /// settings, the SDK's store, the exit's state directory): the marked
-    /// route paths, sorted. They are public and hold no secret. A client
-    /// that cannot write them keeps the set in memory for the process.
+    /// The marked route paths, sorted: the persisted form of a set of
+    /// routes. [`Self::all`] has no route list, and persisted as an empty
+    /// one it would read back as no mark: a client persists
+    /// [`Self::persisted_value`], the form of both.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, on [`Self::all`].
     #[must_use]
     pub fn persisted(&self) -> Vec<String> {
+        debug_assert!(
+            !self.all,
+            "every route marked has no route list: persist persisted_value"
+        );
         self.routes.iter().cloned().collect()
+    }
+
+    /// The form a client persists, where it already persists state (app
+    /// settings, the SDK's store, the exit's state directory): the JSON
+    /// array of the marked route paths, sorted, or
+    /// `{"all_routes_marked":true}` for [`Self::all`]. Public, no secret. A
+    /// client that cannot write it keeps the set in memory for the process.
+    #[must_use]
+    pub fn persisted_value(&self) -> serde_json::Value {
+        if self.all {
+            let mut all = serde_json::Map::new();
+            all.insert(ALL_ROUTES_MARKED.to_owned(), serde_json::Value::Bool(true));
+            return serde_json::Value::Object(all);
+        }
+        serde_json::Value::from(self.routes.iter().cloned().collect::<Vec<_>>())
+    }
+
+    /// [`Self::persisted_value`] as the bytes of its JSON.
+    #[must_use]
+    pub fn persisted_json(&self) -> Vec<u8> {
+        self.persisted_value().to_string().into_bytes()
+    }
+
+    /// Reads a [`Self::persisted_value`] form: a JSON array of strings (an
+    /// entry no read could have marked is left out, as [`Self::restore`]
+    /// does), or exactly `{"all_routes_marked":true}`. `None` for any other
+    /// shape: damage, which the store heals to [`Self::all`].
+    #[must_use]
+    pub fn from_persisted_value(value: &serde_json::Value) -> Option<Self> {
+        match value {
+            serde_json::Value::Array(entries) => {
+                let routes = entries
+                    .iter()
+                    .map(serde_json::Value::as_str)
+                    .collect::<Option<Vec<_>>>()?;
+                let mut seen = Self::new();
+                seen.restore(&routes);
+                Some(seen)
+            }
+            serde_json::Value::Object(fields)
+                if fields.len() == 1
+                    && fields.get(ALL_ROUTES_MARKED) == Some(&serde_json::Value::Bool(true)) =>
+            {
+                Some(Self::all())
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::from_persisted_value`] from the bytes of a file: `None` too
+    /// when they are not JSON, or empty.
+    #[must_use]
+    pub fn from_persisted_json(bytes: &[u8]) -> Option<Self> {
+        Self::from_persisted_value(&serde_json::from_slice(bytes).ok()?)
     }
 
     /// Add the marks of a [`Self::persisted`] form, at start. Marks already
     /// held stay, so a restore only adds. A `/v3` route this build does not
     /// read is kept, so a downgraded build hands the marks of a later one
     /// back when it is upgraded again; an entry no read could have marked (a
-    /// succession route, a URL, a query) is left out. A persisted form that
-    /// cannot be read counts as no mark: the client restores nothing and the
-    /// next verified document marks its route again.
+    /// succession route, a URL, a query) is left out. On [`Self::all`] a
+    /// restore changes nothing.
     pub fn restore<S: AsRef<str>>(&mut self, persisted: &[S]) {
+        if self.all {
+            return;
+        }
         self.routes.extend(
             persisted
                 .iter()
@@ -225,9 +338,24 @@ impl V3Seen {
         );
     }
 
+    /// Adds the marks of `other`, dropping none: [`Self::all`] on either
+    /// side gives [`Self::all`]. `true` when `self` changed.
+    pub fn join(&mut self, other: &Self) -> bool {
+        if self.all {
+            return false;
+        }
+        if other.all {
+            *self = Self::all();
+            return true;
+        }
+        let before = self.routes.len();
+        self.routes.extend(other.routes.iter().cloned());
+        self.routes.len() != before
+    }
+
     /// Mark `route`, answering whether the mark is new.
     fn mark(&mut self, route: &str) -> bool {
-        if self.routes.contains(route) {
+        if self.all || self.routes.contains(route) {
             return false;
         }
         self.routes.insert(route.to_owned())
@@ -243,8 +371,9 @@ pub struct StickyRead<T, E> {
     /// that a `404` on a marked route is [`V3Refusal::Withdrawn`].
     pub read: V3Read<T, E>,
     /// This read set the mark of its route: the client persists
-    /// [`V3Seen::persisted`]. False when the route was already marked, so a
-    /// client writes its store only when the set changed.
+    /// [`V3Seen::persisted_value`]. False when the route was already marked,
+    /// or every route is ([`V3Seen::all`]), so a client writes its store
+    /// only when the set changed.
     pub marked: bool,
 }
 
@@ -798,6 +927,159 @@ mod tests {
             !restored_route.marked,
             "a restored mark is no change to persist"
         );
+    }
+
+    /// The one persisted form of every route marked.
+    fn all_routes_marked() -> serde_json::Value {
+        serde_json::json!({ "all_routes_marked": true })
+    }
+
+    #[test]
+    fn every_route_marked_refuses_a_404_on_every_document_route_and_marks_no_succession_route() {
+        let succession = crate::product::ANCHOR_SUCCESSION_PATH_V3.replace("{anchor}", "server");
+        let mut seen = V3Seen::all();
+        assert!(seen.is_all());
+
+        for route in [EXITS, NOTICES, "/v3/a-route-of-a-later-build"] {
+            assert!(seen.is_seen(route), "{route}");
+            let read = sticky_ok(&mut seen, route, 404);
+            assert!(
+                matches!(read.read, V3Read::Refused(V3Refusal::Withdrawn)),
+                "{route}: {:?}",
+                read.read
+            );
+        }
+        assert!(!seen.is_seen(&succession));
+        assert!(!seen.is_seen("/v3/exits?since=1"));
+        assert!(!seen.is_seen("/v1/exits"));
+        let never_rotated = sticky_ok(&mut seen, &succession, 404);
+        assert!(
+            matches!(never_rotated.read, V3Read::FallBack),
+            "{:?}",
+            never_rotated.read
+        );
+    }
+
+    #[test]
+    fn a_verified_read_on_every_route_marked_sets_no_mark_to_persist() {
+        let mut seen = V3Seen::all();
+        let read = sticky_ok(&mut seen, EXITS, 200);
+        assert!(matches!(read.read, V3Read::Verified(4)));
+        assert!(!read.marked, "nothing changes on disk");
+        seen.restore(&[NOTICES]);
+        assert_eq!(seen, V3Seen::all());
+        assert_eq!(seen.persisted_value(), all_routes_marked());
+    }
+
+    #[test]
+    fn every_route_marked_round_trips_through_its_one_persisted_form() {
+        let all = V3Seen::all();
+        assert_eq!(all.persisted_value(), all_routes_marked());
+        assert_eq!(all.persisted_json(), b"{\"all_routes_marked\":true}");
+        assert_eq!(
+            V3Seen::from_persisted_value(&all_routes_marked()),
+            Some(all.clone())
+        );
+        assert_eq!(
+            V3Seen::from_persisted_json(&all.persisted_json()),
+            Some(all)
+        );
+
+        let mut routes = V3Seen::new();
+        routes.restore(&[NOTICES, EXITS]);
+        assert_eq!(
+            routes.persisted_value(),
+            serde_json::json!([EXITS, NOTICES]),
+            "a set of routes keeps the form of the earlier builds"
+        );
+        assert_eq!(
+            V3Seen::from_persisted_json(&routes.persisted_json()),
+            Some(routes)
+        );
+    }
+
+    #[test]
+    fn every_route_marked_is_refused_by_a_reader_of_the_route_lists_alone() {
+        // The marks readers before this form read a list of routes, alone or
+        // per environment: each fails to parse the object, rather than
+        // reading one unknown route and falling back on the rest.
+        let all = V3Seen::all().persisted_value();
+        assert!(serde_json::from_value::<Vec<String>>(all.clone()).is_err());
+        let per_environment = serde_json::json!({ "warren/beta/server": all.clone() });
+        assert!(
+            serde_json::from_value::<std::collections::BTreeMap<String, Vec<String>>>(
+                per_environment
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<std::collections::BTreeMap<String, Vec<String>>>(all).is_err()
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "every route marked has no route list")]
+    fn the_route_list_of_every_route_marked_is_never_persisted() {
+        // Persisted as an empty list, every route marked would read back as
+        // no mark.
+        let _ = V3Seen::all().persisted();
+    }
+
+    #[test]
+    fn a_persisted_form_of_any_other_shape_is_damage() {
+        for damaged in [
+            "",
+            "not json",
+            "null",
+            "true",
+            "3",
+            "\"/v3/exits\"",
+            "{}",
+            "{\"all_routes_marked\":false}",
+            "{\"all_routes_marked\":\"true\"}",
+            "{\"all_routes_marked\":1}",
+            "{\"all_routes_marked\":true,\"routes\":[]}",
+            "{\"all_routes\":true}",
+            "[\"/v3/exits\",3]",
+            "[null]",
+            "[[\"/v3/exits\"]]",
+        ] {
+            assert_eq!(
+                V3Seen::from_persisted_json(damaged.as_bytes()),
+                None,
+                "{damaged}"
+            );
+        }
+        let read =
+            V3Seen::from_persisted_json(b"[\"/v3/exits\",\"/v3/anchors/server/succession\"]");
+        let mut exits = V3Seen::new();
+        exits.restore(&[EXITS]);
+        assert_eq!(
+            read,
+            Some(exits),
+            "a list of strings parses, without what no read could mark"
+        );
+    }
+
+    #[test]
+    fn a_join_drops_no_mark_and_every_route_marked_takes_the_rest_in() {
+        let mut exits = V3Seen::new();
+        exits.restore(&[EXITS]);
+        let mut notices = V3Seen::new();
+        notices.restore(&[NOTICES]);
+
+        let mut both = exits.clone();
+        assert!(both.join(&notices));
+        assert_eq!(both.persisted(), vec![EXITS.to_owned(), NOTICES.to_owned()]);
+        assert!(!both.join(&exits), "nothing new");
+
+        let mut healed = exits.clone();
+        assert!(healed.join(&V3Seen::all()));
+        assert_eq!(healed, V3Seen::all());
+        let mut all = V3Seen::all();
+        assert!(!all.join(&both), "every route marked takes no route in");
+        assert_eq!(all, V3Seen::all());
     }
 
     #[test]
