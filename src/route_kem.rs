@@ -160,6 +160,7 @@ mod tests {
             max_routes_per_anchor: 32,
             exit_ids_hex: vec![ExitId::from_bytes([1; 16])],
             kem_signature: None,
+            kem_key_envelope: None,
         }
     }
 

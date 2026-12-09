@@ -1173,6 +1173,7 @@ fn route_admission_info() -> RouteAdmissionInfo {
             ExitId::from_bytes([0xfe; 16]),
         ],
         kem_signature: None,
+        kem_key_envelope: None,
     }
 }
 

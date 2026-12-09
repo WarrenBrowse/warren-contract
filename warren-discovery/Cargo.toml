@@ -14,13 +14,21 @@ workspace = true
 [dependencies]
 warren-contract = { path = ".." }
 warrenguard-wire = { workspace = true }
-warrenguard-multihop = { workspace = true }
+# `signatures`: the `/v3` directory chain, whose links are signature sets.
+warrenguard-multihop = { workspace = true, features = ["signatures"] }
+# Signature sets, policy rows and trust anchors of the signed envelope.
+warrenguard-suite = { workspace = true, features = ["signatures"] }
 ed25519-dalek = { version = "2", features = ["zeroize", "rand_core"] }
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
 thiserror = "2"
+
+[dev-dependencies]
+# Carries the agility drill suite through every envelope and the `/v3` chain.
+warrenguard-suite = { workspace = true, features = ["agility-drill"] }
+warrenguard-multihop = { workspace = true, features = ["agility-drill"] }
 
 [features]
 # Exposes directory-minting fixtures for OTHER crates' tests (e.g. the SDK

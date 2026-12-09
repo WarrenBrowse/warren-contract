@@ -19,11 +19,13 @@
 
 mod announcements;
 mod candidacy;
-mod envelope;
+mod documents_v3;
+pub mod envelope;
 mod forum_digest;
 mod issuer_directory;
 mod json_io;
 mod multihop_directory;
+mod multihop_directory_v3;
 mod notices;
 mod path_aware;
 mod pick;
@@ -33,6 +35,8 @@ mod roster;
 mod rtt;
 mod selector;
 mod signed;
+#[cfg(test)]
+mod test_support;
 mod version_range;
 
 /// Directory-minting fixtures for other crates' tests (behind `test-helpers`).
@@ -45,6 +49,18 @@ pub use announcements::{
 };
 pub use candidacy::{
     Candidacy, ListJudge, ListRead, ListVersion, NodeMarks, STALE_MARK_MAX_AGE_SECS,
+};
+pub use documents_v3::{
+    ANNOUNCEMENTS_PATH_V3, AnnouncementsV3, BROWSER_PROXY_DIRECTORY_PATH_V3, FORUM_DIGEST_PATH_V3,
+    ForumDigestV3, ForumDigestV3Error, IssuerDirectoryV3, IssuerDirectoryV3Error, NOTICES_PATH_V3,
+    NoticesV3, PORT_ENTITLEMENT_DIRECTORY_PATH_V3, RELAY_LIST_PATH_V3, RelayListV3,
+    RelayListV3Error, SESSION_TOKEN_DIRECTORY_PATH_V3, sign_announcements_v3, sign_forum_digest_v3,
+    sign_issuer_directory_v3, sign_notices_v3, sign_relay_list_v3, verify_announcements_v3,
+    verify_forum_digest_v3, verify_issuer_directory_v3, verify_notices_v3, verify_relay_list_v3,
+};
+pub use envelope::{
+    EnvelopeError, EnvelopeTrust, SignedEnvelope, schema, sign_document, sign_envelope,
+    verify_document,
 };
 pub use forum_digest::{
     FORUM_DIGEST_VERSION, ForumDigestError, SignedForumDigest, UNREAD_SATURATED,
@@ -65,6 +81,12 @@ pub use multihop_directory::{
     VerifiedEntry, VerifiedExit, VerifiedMultiHopDirectory, ensure_lossless_roundtrip,
     redact_exit_endpoints, sign_directory_draft, sign_multihop_directory, valid_circuits,
     verify_multihop_directory, verify_multihop_directory_any,
+};
+pub use multihop_directory_v3::{
+    DirectoryBodyError, DirectoryChainV3, DirectoryTrustError, DirectoryTrustV3, DirectoryV3Error,
+    JsonTypedKey, MULTIHOP_DIRECTORY_PATH_V3, MULTIHOP_RELAY_DIRECTORY_PATH_V3,
+    MultiHopDirectoryV3, NodeEntryV3, NodeExtrasV3, VerifiedMultiHopDirectoryV3, directory_v3_body,
+    mint_chain_v3, sign_directory_v3, verify_multihop_directory_body, verify_multihop_directory_v3,
 };
 pub use notices::{
     NOTICES_VERSION, NoticesError, SignedNotices, VerifiedNotices, sign_notices,
@@ -107,4 +129,18 @@ pub use warren_contract::dto::{Announcement, AnnouncementCta, Notice, NoticeLeve
 pub mod warren_types {
     pub use ed25519_dalek::SigningKey;
     pub use warrenguard_wire::{ExitId, WarrenExitAddr, WarrenPubkey};
+}
+
+/// Re-exports of the signature-set and `/v3` chain types the envelope and
+/// directory entry points take or return, so a signer or a verifier needs
+/// no direct dependency on the engine crates.
+pub mod suite_types {
+    pub use warrenguard_multihop::directory_chain_v3::{
+        ChainV3Error, NodeDescriptorV3, OperationalKeySet, TypedKey,
+    };
+    pub use warrenguard_suite::signature::{
+        AnchorKey, HolderSeed, JsonSetEntry, KeyClass, KeyPurpose, PublicKey, SetRefusal,
+        SignatureSet, SigningKey, TrustAnchor, UncoveredReason,
+    };
+    pub use warrenguard_suite::{KemSuite, PolicyRow, SigAlg, SigPolicy};
 }

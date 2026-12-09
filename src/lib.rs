@@ -29,6 +29,7 @@ pub mod auth;
 pub mod device_revocation;
 pub mod dto;
 pub mod env;
+pub mod envelope;
 pub mod fallback;
 pub mod killswitch;
 pub mod pf_attribution;
@@ -36,6 +37,7 @@ pub mod phase;
 pub mod product;
 pub mod release;
 pub mod route_kem;
+pub mod route_kem_v2;
 pub mod ss58;
 
 /// Redacts an untrusted input for error display: at most the first 8

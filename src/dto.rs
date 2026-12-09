@@ -4936,6 +4936,13 @@ pub struct RouteAdmissionInfo {
     /// is not used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kem_signature: Option<RouteKemSignature>,
+    /// The same vouching as a signature set under the server anchor
+    /// ([`crate::route_kem_v2`]): an envelope whose body names the KEM key
+    /// and its validity. Absent from a server that predates it; a client
+    /// that holds the anchor table checks this one and ignores
+    /// [`Self::kem_signature`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_key_envelope: Option<crate::envelope::SignedEnvelope>,
 }
 
 /// The API's Ed25519 signature over the route KEM key of a

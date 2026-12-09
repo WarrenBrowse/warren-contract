@@ -308,7 +308,7 @@ fn is_valid_edge_cert_pin(s: &str) -> bool {
 /// well-formed pin. Shared by the verify and sign paths: a malformed pin
 /// must be refused wherever it is encountered, not merely accepted by a
 /// lenient signer and only caught by a strict verifier (or vice versa).
-fn check_edge_cert_pins(nodes: &[NodeEntry]) -> Result<(), DirectoryError> {
+pub(crate) fn check_edge_cert_pins(nodes: &[NodeEntry]) -> Result<(), DirectoryError> {
     for node in nodes {
         if let Some(pin) = node.edge_cert_sha256.as_deref()
             && !is_valid_edge_cert_pin(pin)
@@ -588,6 +588,12 @@ pub struct MultiHopDirectoryDraft {
     /// generation, so a replayed-but-older draft cannot raise it. The
     /// admin bumps it on every re-mint.
     pub generation: u64,
+    /// The `/v3` chain over the same nodes: the root's signature set over
+    /// the operational key set, and the operational signature set over the
+    /// node list. Absent from a draft minted before the `/v3` route, which
+    /// then serves `404` there and the `/v2` routes as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_v3: Option<crate::multihop_directory_v3::DirectoryChainV3>,
 }
 
 impl MultiHopDirectoryDraft {
@@ -681,7 +687,7 @@ pub fn redact_exit_endpoints(nodes: &[NodeEntry]) -> Vec<NodeEntry> {
 /// `operational_pubkey`: the relay descriptor, the exit descriptor, and
 /// the geo+identity attestation. A node failing any check is not vouched
 /// by the offline key and must be dropped.
-fn node_fully_vouched(operational_pubkey: &VerifyingKey, node: &NodeEntry) -> bool {
+pub(crate) fn node_fully_vouched(operational_pubkey: &VerifyingKey, node: &NodeEntry) -> bool {
     if verify_relay_descriptor(operational_pubkey, &node.relay).is_err() {
         return false;
     }
@@ -1126,6 +1132,59 @@ pub mod test_helpers {
         .expect("fixture nodes never carry a malformed edge-cert pin");
         serde_json::to_string(&signed).expect("serialize minted directory")
     }
+
+    /// The signers of a `/v3` directory: the root, operational and server
+    /// keys of the signature sets, and the legacy operational key the node
+    /// descriptors stay signed with.
+    pub struct DirectoryV3Signers<'a> {
+        /// The root's composite key.
+        pub root: &'a warrenguard_suite::signature::SigningKey,
+        /// The operational composite key.
+        pub operational: &'a warrenguard_suite::signature::SigningKey,
+        /// The legacy Ed25519 operational key.
+        pub operational_legacy: &'a SigningKey,
+        /// The server's composite key.
+        pub server: &'a warrenguard_suite::signature::SigningKey,
+    }
+
+    /// Mints the `/v3` envelope of the two exits of [`mint_directory_json`].
+    #[must_use]
+    pub fn mint_directory_v3_json(
+        signers: &DirectoryV3Signers<'_>,
+        generation: u64,
+        signed_at: u64,
+        expires_at: u64,
+    ) -> String {
+        let op = signers.operational_legacy;
+        let nodes = vec![
+            vouched_node(op, 10, "RO", 100),
+            vouched_node(op, 20, "NL", 200),
+        ];
+        let chain = crate::multihop_directory_v3::mint_chain_v3(
+            &nodes,
+            Vec::new(),
+            &op.verifying_key(),
+            &[(signers.root, [1; 32])],
+            &[(signers.operational, [2; 32])],
+        )
+        .expect("the fixture chain mints");
+        let draft = super::MultiHopDirectoryDraft {
+            nodes: nodes.clone(),
+            operational_pubkey_hex: hex::encode(op.verifying_key().as_bytes()),
+            operational_cert_hex: String::new(),
+            generation,
+            chain_v3: Some(chain),
+        };
+        let signed = crate::multihop_directory_v3::sign_directory_v3(
+            &draft,
+            nodes,
+            &[signers.server],
+            signed_at,
+            expires_at,
+        )
+        .expect("the fixture directory signs");
+        serde_json::to_string(&signed).expect("serialize minted directory")
+    }
 }
 
 #[cfg(test)]
@@ -1147,6 +1206,7 @@ mod tests {
             operational_pubkey_hex: "00".repeat(32),
             operational_cert_hex: "00".repeat(64),
             generation: 7,
+            chain_v3: None,
         };
         let raw = serde_json::to_vec(&draft).expect("serialize draft");
         ensure_lossless_roundtrip(&raw).expect("a draft this build fully models must round-trip");
@@ -1636,6 +1696,7 @@ mod tests {
             operational_pubkey_hex: hex::encode(op.verifying_key().as_bytes()),
             operational_cert_hex: hex::encode(cert),
             generation: 9,
+            chain_v3: None,
         }
     }
 

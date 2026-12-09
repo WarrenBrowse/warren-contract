@@ -18,10 +18,13 @@ members = ["warren-discovery"]
 # a consumer's [patch] does not apply to path-sourced deps). Local dev and CI
 # override these with the sibling `../warrenguard` via the `[patch]` at the foot
 # of this file. Keep the rev in lockstep with `.warrenguard-version`.
-warrenguard-wire = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "5b28aebfff019a979bd239e25f406710ac78001d" }
-warrenguard-multihop = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "5b28aebfff019a979bd239e25f406710ac78001d" }
+warrenguard-wire = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
+warrenguard-multihop = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
+# The signature registries, signature sets and succession statements the
+# anchor table and the signed envelope rest on.
+warrenguard-suite = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
 # Dev-only: anchors the entitlement envelope's token length on the engine's.
-warrenguard-token = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "5b28aebfff019a979bd239e25f406710ac78001d" }
+warrenguard-token = { git = "https://github.com/WarrenBrowse/warrenguard.git", rev = "d5fdc6caa288d6755f403bd66c72c05201618fd7" }
 
 # Lints applied to every crate in the workspace via `[lints] workspace = true`.
 # Mirrors warren-sdk-rs / warren-core policy: zero unsafe, deny correctness,
@@ -53,6 +56,8 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 # For ExitId, re-exported by the /v1 DTOs.
 warrenguard-wire = { workspace = true }
+# The typed anchor table: each anchor's key set, policy rows and succession.
+warrenguard-suite = { workspace = true, features = ["signatures"] }
 # The X-Warren request-signing procedure (client side) lives here so the SDK
 # and the backend cannot drift on how a signature is computed, not only on the
 # canonical message.
@@ -79,6 +84,8 @@ seal = ["dep:chacha20poly1305", "dep:rand_core"]
 
 [dev-dependencies]
 warrenguard-token = { workspace = true }
+# Carries the agility drill suite through the anchor succession.
+warrenguard-suite = { workspace = true, features = ["agility-drill"] }
 
 # Local-dev / CI override: resolve the WarrenGuard engine crates from the
 # sibling checkout (`../warrenguard`) instead of fetching the pinned git rev in
@@ -91,3 +98,4 @@ warrenguard-token = { workspace = true }
 warrenguard-wire = { path = "../warrenguard/crates/warrenguard-wire" }
 warrenguard-multihop = { path = "../warrenguard/crates/warrenguard-multihop" }
 warrenguard-token = { path = "../warrenguard/crates/warrenguard-token" }
+warrenguard-suite = { path = "../warrenguard/crates/warrenguard-suite" }

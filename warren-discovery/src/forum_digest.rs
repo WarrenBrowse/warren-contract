@@ -143,6 +143,25 @@ pub struct VerifiedForumDigest {
 }
 
 impl VerifiedForumDigest {
+    /// A digest from counts already authenticated by another envelope,
+    /// `None` when they hold a character outside `[0-9a-f]`.
+    pub(crate) fn from_counts(
+        counts_hex: String,
+        generation: u64,
+        signed_at: u64,
+        expires_at: u64,
+    ) -> Option<Self> {
+        counts_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            .then_some(Self {
+                counts_hex,
+                generation,
+                signed_at,
+                expires_at,
+            })
+    }
+
     /// True if `now_unix_secs` is at or past the signed expiry.
     #[must_use]
     pub fn is_expired(&self, now_unix_secs: u64) -> bool {
