@@ -245,7 +245,7 @@ fn envelope_fits_the_natpmp_credential_trailer() {
 #[cfg(feature = "seal")]
 mod seal {
     use super::*;
-    use warren_contract::pf_attribution::{ACCOUNT_PUBKEY_LEN, seal, seal_with_nonce};
+    use warren_contract::pf_attribution::{ACCOUNT_PUBKEY_LEN, AccountKind, seal, seal_with_nonce};
 
     #[test]
     fn sealing_the_vector_inputs_reproduces_the_vector_tag() {
@@ -281,7 +281,13 @@ mod seal {
         assert_ne!(first.ciphertext(), second.ciphertext());
         for tag in [&first, &second] {
             tag.verify(&signing.verifying_key()).expect("verifies");
-            assert_eq!(*tag.open(&k_enc).expect("opens"), account);
+            let opened = tag.open(&k_enc).expect("opens");
+            assert_eq!(
+                opened.kind(),
+                AccountKind::Legacy,
+                "a v1 tag seals a wb key"
+            );
+            assert_eq!(*opened.id(), account);
         }
     }
 
@@ -289,10 +295,11 @@ mod seal {
     fn opening_the_vector_tag_recovers_the_account_pubkey() {
         let v = vector();
         let tag = AttributionTag::from_bytes(&bytes::<TAG_LEN>(&v.tag.tag_hex)).expect("tag");
-        let pubkey = tag
+        let opened = tag
             .open(&bytes(&v.keys.k_enc_hex))
             .expect("the vector k_enc opens the vector tag");
-        assert_eq!(hex::encode(*pubkey), v.tag.account_pubkey_hex);
+        assert_eq!(opened.kind(), AccountKind::Legacy);
+        assert_eq!(hex::encode(opened.id()), v.tag.account_pubkey_hex);
     }
 
     #[test]

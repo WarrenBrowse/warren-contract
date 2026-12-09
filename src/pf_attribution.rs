@@ -3,15 +3,27 @@
 //! the NAT-PMP credential trailer (warren-core doc 105, section 3).
 //!
 //! ```text
-//! tag      = version:u8 (=1) || epoch:u64 BE || nonce:[u8; 24]
+//! tag      = version:u8 (1 or 3) || epoch:u64 BE || nonce:[u8; 24]
 //!         || ciphertext:[u8; 48] || signature:[u8; 64]          145 bytes
 //! envelope = version:u8 (=1) || token:[u8; 354] || tag:[u8; 145]  500 bytes
 //! ```
 //!
-//! The ciphertext is XChaCha20-Poly1305 under `k_enc` of the 32-byte account
-//! pubkey, with [`aad`] as associated data. The signature is Ed25519 under
-//! `k_sign` over [`signing_preimage`]. Both layouts are frozen by
-//! `vectors/pf_attribution.json`.
+//! The ciphertext is XChaCha20-Poly1305 under `k_enc` of 32 bytes naming the
+//! account. The signature is Ed25519 under `k_sign`. Two tag versions are
+//! read:
+//!
+//! - version 1 seals the Ed25519 key of a `wb` account, with [`aad`] as
+//!   associated data and [`signing_preimage`] signed;
+//! - version 3 seals the id of an account of either [`AccountKind`], with
+//!   [`aad_v3`] as associated data, which binds the kind, and
+//!   [`signing_preimage_v3`] signed, which does not name it: an exit verifies
+//!   the tag without learning the kind, and the opener tries each kind's
+//!   associated data, of which exactly one authenticates.
+//!
+//! Version 2 is never assigned: `vectors/pf_attribution.json` pins a tag of
+//! version 2 as an unknown version, and every consumer replays that file. The
+//! layouts are frozen by `vectors/pf_attribution.json` (version 1) and
+//! `vectors/pf_attribution_v3.json` (version 3).
 //!
 //! # Where each half of the crypto lives
 //!
@@ -37,8 +49,10 @@ use zeroize::Zeroizing;
 use crate::dto::PubkeyHex;
 
 /// Domain separator prefixed to both the AEAD associated data and the
-/// signature preimage.
+/// signature preimage of a version 1 tag.
 pub const DOMAIN: &[u8] = b"warren/pf-attribution/v1";
+/// Domain separator of a version 3 tag, the same length as [`DOMAIN`].
+pub const DOMAIN_V3: &[u8] = b"warren/pf-attribution/v3";
 /// HKDF-SHA256 info deriving the tag encryption key `k_enc` from the API
 /// signing key.
 pub const HKDF_INFO_AEAD: &[u8] = b"warren/pf-attribution/aead/v1";
@@ -46,12 +60,53 @@ pub const HKDF_INFO_AEAD: &[u8] = b"warren/pf-attribution/aead/v1";
 /// signing key.
 pub const HKDF_INFO_SIGN: &[u8] = b"warren/pf-attribution/sign/v1";
 
-/// The only tag version this build mints and accepts.
+/// Tag version 1: the sealed 32 bytes are a `wb` account's Ed25519 key.
 pub const TAG_VERSION: u8 = 1;
+/// Tag version 3: the sealed 32 bytes are the id of an account of the
+/// [`AccountKind`] its associated data binds.
+pub const TAG_VERSION_V3: u8 = 3;
+/// Every tag version this build parses and verifies.
+pub const ACCEPTED_TAG_VERSIONS: [u8; 2] = [TAG_VERSION, TAG_VERSION_V3];
+
+/// The kind of account a version 3 tag seals, bound by its associated data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccountKind {
+    /// A `wb` account: the 32 bytes are its Ed25519 key.
+    Legacy,
+    /// A `wq` account: the 32 bytes are its key-set account id.
+    KeySet,
+}
+
+impl AccountKind {
+    /// Every kind, in the order an opener tries them.
+    pub const ALL: [Self; 2] = [Self::Legacy, Self::KeySet];
+
+    /// The byte [`aad_v3`] carries.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Legacy => 1,
+            Self::KeySet => 2,
+        }
+    }
+
+    /// The kind of an account address.
+    #[must_use]
+    pub const fn of(address: &crate::ss58::AccountAddress) -> Self {
+        match address {
+            crate::ss58::AccountAddress::Legacy(_) => Self::Legacy,
+            crate::ss58::AccountAddress::KeySet(_) => Self::KeySet,
+        }
+    }
+}
 /// XChaCha20-Poly1305 nonce length, fresh per tag.
 pub const NONCE_LEN: usize = 24;
-/// Plaintext length: the account's Ed25519 public key.
+/// Plaintext length: a `wb` account's Ed25519 public key, or a `wq` account
+/// id (both 32 bytes).
 pub const ACCOUNT_PUBKEY_LEN: usize = 32;
+/// Length of `k_enc`, the XChaCha20-Poly1305 key the API seals and opens tags
+/// under.
+pub const K_ENC_LEN: usize = 32;
 /// Sealed account pubkey plus the 16-byte Poly1305 tag.
 pub const CIPHERTEXT_LEN: usize = ACCOUNT_PUBKEY_LEN + 16;
 /// Ed25519 signature length.
@@ -60,6 +115,8 @@ pub const SIGNATURE_LEN: usize = 64;
 pub const TAG_LEN: usize = 1 + 8 + NONCE_LEN + CIPHERTEXT_LEN + SIGNATURE_LEN;
 /// Length of [`aad`].
 pub const AAD_LEN: usize = DOMAIN.len() + 1 + 8;
+/// Length of [`aad_v3`]: the header and the kind byte.
+pub const AAD_V3_LEN: usize = AAD_LEN + 1;
 /// Length of [`signing_preimage`].
 pub const SIGNING_PREIMAGE_LEN: usize = AAD_LEN + NONCE_LEN + CIPHERTEXT_LEN;
 
@@ -88,7 +145,7 @@ pub enum AttributionTagError {
         /// Length received.
         actual: usize,
     },
-    /// The version byte is not [`TAG_VERSION`].
+    /// The version byte is not one of [`ACCEPTED_TAG_VERSIONS`].
     #[error("unsupported attribution tag version {0}")]
     UnsupportedVersion(u8),
     /// The signature does not verify under the published attribution key.
@@ -103,30 +160,74 @@ pub enum AttributionTagError {
     Undecryptable,
 }
 
-/// The AEAD associated data: `DOMAIN || version || epoch BE`. Binds the
-/// sealed pubkey to its tag version and entitlement epoch.
-#[must_use]
-pub fn aad(epoch: u64) -> [u8; AAD_LEN] {
+/// `domain || version || epoch BE`, the domain the version's own. Only
+/// called with an accepted version.
+fn header(version: u8, epoch: u64) -> [u8; AAD_LEN] {
+    let domain = if version == TAG_VERSION_V3 {
+        DOMAIN_V3
+    } else {
+        DOMAIN
+    };
     let mut out = [0u8; AAD_LEN];
-    out[..DOMAIN.len()].copy_from_slice(DOMAIN);
-    out[DOMAIN.len()] = TAG_VERSION;
-    out[DOMAIN.len() + 1..].copy_from_slice(&epoch.to_be_bytes());
+    out[..domain.len()].copy_from_slice(domain);
+    out[domain.len()] = version;
+    out[domain.len() + 1..].copy_from_slice(&epoch.to_be_bytes());
     out
 }
 
-/// The Ed25519 signature preimage:
-/// `DOMAIN || version || epoch BE || nonce || ciphertext`.
+fn preimage(
+    version: u8,
+    epoch: u64,
+    nonce: &[u8; NONCE_LEN],
+    ciphertext: &[u8; CIPHERTEXT_LEN],
+) -> [u8; SIGNING_PREIMAGE_LEN] {
+    let mut out = [0u8; SIGNING_PREIMAGE_LEN];
+    out[..AAD_LEN].copy_from_slice(&header(version, epoch));
+    out[AAD_LEN..AAD_LEN + NONCE_LEN].copy_from_slice(nonce);
+    out[AAD_LEN + NONCE_LEN..].copy_from_slice(ciphertext);
+    out
+}
+
+/// The AEAD associated data of a version 1 tag: `DOMAIN || 1 || epoch BE`.
+/// Binds the sealed pubkey to its tag version and entitlement epoch.
+#[must_use]
+pub fn aad(epoch: u64) -> [u8; AAD_LEN] {
+    header(TAG_VERSION, epoch)
+}
+
+/// The AEAD associated data of a version 3 tag:
+/// `DOMAIN_V3 || 3 || epoch BE || kind`. Binds the sealed id to its tag
+/// version, its entitlement epoch and its account kind, so an id never opens
+/// as an account of the other kind.
+#[must_use]
+pub fn aad_v3(epoch: u64, kind: AccountKind) -> [u8; AAD_V3_LEN] {
+    let mut out = [0u8; AAD_V3_LEN];
+    out[..AAD_LEN].copy_from_slice(&header(TAG_VERSION_V3, epoch));
+    out[AAD_LEN] = kind.code();
+    out
+}
+
+/// The Ed25519 signature preimage of a version 1 tag:
+/// `DOMAIN || 1 || epoch BE || nonce || ciphertext`.
 #[must_use]
 pub fn signing_preimage(
     epoch: u64,
     nonce: &[u8; NONCE_LEN],
     ciphertext: &[u8; CIPHERTEXT_LEN],
 ) -> [u8; SIGNING_PREIMAGE_LEN] {
-    let mut out = [0u8; SIGNING_PREIMAGE_LEN];
-    out[..AAD_LEN].copy_from_slice(&aad(epoch));
-    out[AAD_LEN..AAD_LEN + NONCE_LEN].copy_from_slice(nonce);
-    out[AAD_LEN + NONCE_LEN..].copy_from_slice(ciphertext);
-    out
+    preimage(TAG_VERSION, epoch, nonce, ciphertext)
+}
+
+/// The Ed25519 signature preimage of a version 3 tag:
+/// `DOMAIN_V3 || 3 || epoch BE || nonce || ciphertext`. It names no kind, so
+/// an exit that verifies the tag does not learn it.
+#[must_use]
+pub fn signing_preimage_v3(
+    epoch: u64,
+    nonce: &[u8; NONCE_LEN],
+    ciphertext: &[u8; CIPHERTEXT_LEN],
+) -> [u8; SIGNING_PREIMAGE_LEN] {
+    preimage(TAG_VERSION_V3, epoch, nonce, ciphertext)
 }
 
 /// Decodes the attribution verifying key published in the port-entitlement
@@ -137,7 +238,7 @@ pub fn signing_preimage(
 /// [`AttributionTagError::InvalidVerifyingKey`] when the 32 bytes are not a
 /// valid Ed25519 public key.
 pub fn verifying_key(published: &PubkeyHex) -> Result<VerifyingKey, AttributionTagError> {
-    let raw: [u8; 32] = hex::decode(published.as_str())
+    let raw: [u8; ed25519_dalek::PUBLIC_KEY_LENGTH] = hex::decode(published.as_str())
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or(AttributionTagError::InvalidVerifyingKey)?;
@@ -158,7 +259,7 @@ impl AttributionTag {
     ///
     /// [`AttributionTagError::WrongLength`] unless `bytes` is exactly
     /// [`TAG_LEN`] long, then [`AttributionTagError::UnsupportedVersion`]
-    /// unless the version byte is [`TAG_VERSION`].
+    /// unless the version byte is one of [`ACCEPTED_TAG_VERSIONS`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, AttributionTagError> {
         let raw: [u8; TAG_LEN] =
             bytes
@@ -166,7 +267,7 @@ impl AttributionTag {
                 .map_err(|_| AttributionTagError::WrongLength {
                     actual: bytes.len(),
                 })?;
-        if raw[0] != TAG_VERSION {
+        if !ACCEPTED_TAG_VERSIONS.contains(&raw[0]) {
             return Err(AttributionTagError::UnsupportedVersion(raw[0]));
         }
         Ok(Self(raw))
@@ -178,7 +279,7 @@ impl AttributionTag {
         &self.0
     }
 
-    /// Tag version (always [`TAG_VERSION`] once parsed).
+    /// Tag version, one of [`ACCEPTED_TAG_VERSIONS`] once parsed.
     #[must_use]
     pub fn version(&self) -> u8 {
         self.0[0]
@@ -217,10 +318,15 @@ impl AttributionTag {
             .unwrap_or_else(|_| unreachable!("fixed offsets inside a fixed-size array"))
     }
 
-    /// The preimage this tag's signature covers.
+    /// The preimage this tag's signature covers, under its version's layout.
     #[must_use]
     pub fn signing_preimage(&self) -> [u8; SIGNING_PREIMAGE_LEN] {
-        signing_preimage(self.epoch(), self.nonce(), self.ciphertext())
+        preimage(
+            self.version(),
+            self.epoch(),
+            self.nonce(),
+            self.ciphertext(),
+        )
     }
 
     /// Checks the signature under the published attribution key. Strict
@@ -273,55 +379,43 @@ mod seal_impl {
     use zeroize::Zeroizing;
 
     use super::{
-        ACCOUNT_PUBKEY_LEN, AttributionTag, AttributionTagError, CIPHERTEXT_AT, CIPHERTEXT_LEN,
-        NONCE_AT, NONCE_LEN, SIGNATURE_AT, TAG_LEN, TAG_VERSION, aad, signing_preimage,
+        ACCOUNT_PUBKEY_LEN, AccountKind, AttributionTag, AttributionTagError, CIPHERTEXT_AT,
+        CIPHERTEXT_LEN, K_ENC_LEN, NONCE_AT, NONCE_LEN, SIGNATURE_AT, TAG_LEN, TAG_VERSION,
+        TAG_VERSION_V3, aad, aad_v3, preimage,
     };
+    use crate::ss58::AccountAddress;
 
-    /// Mints the attribution tag of one entitlement: seals `account_pubkey`
-    /// under `k_enc` with a fresh random nonce, and signs the result under
-    /// `k_sign`.
-    ///
-    /// The nonce is drawn here, never taken from the caller: it is what makes
-    /// two tags of one account unlinkable, and a reused one under the same
-    /// `k_enc` yields identical ciphertexts that any exit could match.
-    #[must_use]
-    pub fn seal(
-        k_enc: &[u8; 32],
-        k_sign: &SigningKey,
-        epoch: u64,
-        account_pubkey: &[u8; ACCOUNT_PUBKEY_LEN],
-    ) -> AttributionTag {
+    fn fresh_nonce() -> [u8; NONCE_LEN] {
         let mut nonce = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce);
-        seal_with_nonce(k_enc, k_sign, epoch, &nonce, account_pubkey)
+        nonce
     }
 
-    /// [`seal`] with a caller-chosen nonce, for replaying the corpus vector
-    /// only. Never mint a production tag with it.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn seal_with_nonce(
-        k_enc: &[u8; 32],
+    /// Seals `id` under `aad`, signs, and lays the tag out.
+    fn mint(
+        k_enc: &[u8; K_ENC_LEN],
         k_sign: &SigningKey,
+        version: u8,
         epoch: u64,
         nonce: &[u8; NONCE_LEN],
-        account_pubkey: &[u8; ACCOUNT_PUBKEY_LEN],
+        aad: &[u8],
+        id: &[u8; ACCOUNT_PUBKEY_LEN],
     ) -> AttributionTag {
         let cipher = XChaCha20Poly1305::new(k_enc.into());
         let mut ciphertext = [0u8; CIPHERTEXT_LEN];
-        ciphertext[..ACCOUNT_PUBKEY_LEN].copy_from_slice(account_pubkey);
+        ciphertext[..ACCOUNT_PUBKEY_LEN].copy_from_slice(id);
         let tag = cipher
             .encrypt_in_place_detached(
                 XNonce::from_slice(nonce),
-                &aad(epoch),
+                aad,
                 &mut ciphertext[..ACCOUNT_PUBKEY_LEN],
             )
             .unwrap_or_else(|_| unreachable!("32 bytes is far below the AEAD length limit"));
         ciphertext[ACCOUNT_PUBKEY_LEN..].copy_from_slice(&tag);
 
-        let signature = k_sign.sign(&signing_preimage(epoch, nonce, &ciphertext));
+        let signature = k_sign.sign(&preimage(version, epoch, nonce, &ciphertext));
         let mut out = [0u8; TAG_LEN];
-        out[0] = TAG_VERSION;
+        out[0] = version;
         out[1..NONCE_AT].copy_from_slice(&epoch.to_be_bytes());
         out[NONCE_AT..CIPHERTEXT_AT].copy_from_slice(nonce);
         out[CIPHERTEXT_AT..SIGNATURE_AT].copy_from_slice(&ciphertext);
@@ -329,21 +423,156 @@ mod seal_impl {
         AttributionTag(out)
     }
 
+    /// Mints the version 1 attribution tag of one entitlement: seals the
+    /// `wb` account's `account_pubkey` under `k_enc` with a fresh random
+    /// nonce, and signs the result under `k_sign`.
+    ///
+    /// The nonce is drawn here, never taken from the caller: it is what makes
+    /// two tags of one account unlinkable, and a reused one under the same
+    /// `k_enc` yields identical ciphertexts that any exit could match.
+    #[must_use]
+    pub fn seal(
+        k_enc: &[u8; K_ENC_LEN],
+        k_sign: &SigningKey,
+        epoch: u64,
+        account_pubkey: &[u8; ACCOUNT_PUBKEY_LEN],
+    ) -> AttributionTag {
+        seal_with_nonce(k_enc, k_sign, epoch, &fresh_nonce(), account_pubkey)
+    }
+
+    /// [`seal`] with a caller-chosen nonce, for replaying the corpus vector
+    /// only. Never mint a production tag with it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn seal_with_nonce(
+        k_enc: &[u8; K_ENC_LEN],
+        k_sign: &SigningKey,
+        epoch: u64,
+        nonce: &[u8; NONCE_LEN],
+        account_pubkey: &[u8; ACCOUNT_PUBKEY_LEN],
+    ) -> AttributionTag {
+        mint(
+            k_enc,
+            k_sign,
+            TAG_VERSION,
+            epoch,
+            nonce,
+            &aad(epoch),
+            account_pubkey,
+        )
+    }
+
+    /// Mints the version 3 attribution tag of one entitlement: seals the id
+    /// of `account`, of either kind, with the kind bound by [`aad_v3`], under
+    /// a fresh random nonce, and signs the result under `k_sign`.
+    #[must_use]
+    pub fn seal_account(
+        k_enc: &[u8; K_ENC_LEN],
+        k_sign: &SigningKey,
+        epoch: u64,
+        account: &AccountAddress,
+    ) -> AttributionTag {
+        seal_account_with_nonce(k_enc, k_sign, epoch, &fresh_nonce(), account)
+    }
+
+    /// [`seal_account`] with a caller-chosen nonce, for replaying the corpus
+    /// vector only. Never mint a production tag with it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn seal_account_with_nonce(
+        k_enc: &[u8; K_ENC_LEN],
+        k_sign: &SigningKey,
+        epoch: u64,
+        nonce: &[u8; NONCE_LEN],
+        account: &AccountAddress,
+    ) -> AttributionTag {
+        mint(
+            k_enc,
+            k_sign,
+            TAG_VERSION_V3,
+            epoch,
+            nonce,
+            &aad_v3(epoch, AccountKind::of(account)),
+            account.id(),
+        )
+    }
+
+    /// The account a tag seals, once opened: its kind and its 32 bytes,
+    /// wiped when dropped.
+    pub struct OpenedAccount {
+        kind: AccountKind,
+        id: Zeroizing<[u8; ACCOUNT_PUBKEY_LEN]>,
+    }
+
+    impl OpenedAccount {
+        /// The kind the tag's associated data bound.
+        #[must_use]
+        pub fn kind(&self) -> AccountKind {
+            self.kind
+        }
+
+        /// The 32 bytes: a `wb` key or a `wq` account id, per [`Self::kind`].
+        #[must_use]
+        pub fn id(&self) -> &[u8; ACCOUNT_PUBKEY_LEN] {
+            &self.id
+        }
+
+        /// The account's address.
+        #[must_use]
+        pub fn address(&self) -> AccountAddress {
+            match self.kind {
+                AccountKind::Legacy => AccountAddress::Legacy(*self.id),
+                AccountKind::KeySet => AccountAddress::KeySet(*self.id),
+            }
+        }
+    }
+
+    impl std::fmt::Debug for OpenedAccount {
+        /// The kind only: the id names the account.
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("OpenedAccount")
+                .field("kind", &self.kind)
+                .finish_non_exhaustive()
+        }
+    }
+
     impl AttributionTag {
-        /// Recovers the account pubkey sealed in this tag.
+        /// Recovers the account sealed in this tag, with its kind: a
+        /// version 1 tag seals a `wb` key, a version 3 tag the id of the
+        /// kind whose [`aad_v3`] authenticates it, and exactly one does.
         ///
-        /// The AEAD authenticates the ciphertext, its epoch and its version
-        /// under `k_enc`, which only warren-api derives, so a tag that opens
-        /// was minted by this API. The signature check is for verifiers
-        /// without `k_enc`, the exits.
+        /// The AEAD authenticates the ciphertext, its epoch, its version and
+        /// its kind under `k_enc`, which only warren-api derives, so a tag
+        /// that opens was minted by this API. The signature check is for
+        /// verifiers without `k_enc`, the exits.
         ///
         /// # Errors
         ///
         /// [`AttributionTagError::Undecryptable`] when the tag was sealed
         /// under another key or any authenticated byte was altered.
-        pub fn open(
+        pub fn open(&self, k_enc: &[u8; K_ENC_LEN]) -> Result<OpenedAccount, AttributionTagError> {
+            if self.version() == TAG_VERSION {
+                return self
+                    .open_under(k_enc, &aad(self.epoch()))
+                    .map(|id| OpenedAccount {
+                        kind: AccountKind::Legacy,
+                        id,
+                    });
+            }
+            AccountKind::ALL
+                .into_iter()
+                .find_map(|kind| {
+                    self.open_under(k_enc, &aad_v3(self.epoch(), kind))
+                        .ok()
+                        .map(|id| OpenedAccount { kind, id })
+                })
+                .ok_or(AttributionTagError::Undecryptable)
+        }
+
+        fn open_under(
             &self,
-            k_enc: &[u8; 32],
+            k_enc: &[u8; K_ENC_LEN],
+            aad: &[u8],
         ) -> Result<Zeroizing<[u8; ACCOUNT_PUBKEY_LEN]>, AttributionTagError> {
             let cipher = XChaCha20Poly1305::new(k_enc.into());
             let ciphertext = self.ciphertext();
@@ -352,7 +581,7 @@ mod seal_impl {
             cipher
                 .decrypt_in_place_detached(
                     XNonce::from_slice(self.nonce()),
-                    &aad(self.epoch()),
+                    aad,
                     plaintext.as_mut_slice(),
                     Tag::from_slice(&ciphertext[ACCOUNT_PUBKEY_LEN..]),
                 )
@@ -363,7 +592,7 @@ mod seal_impl {
 }
 
 #[cfg(feature = "seal")]
-pub use seal_impl::{seal, seal_with_nonce};
+pub use seal_impl::{OpenedAccount, seal, seal_account, seal_account_with_nonce, seal_with_nonce};
 
 /// Why an entitlement envelope was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
