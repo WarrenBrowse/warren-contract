@@ -1,9 +1,10 @@
 //! What a client needs to read the `/v3` signed documents, beside the HTTP
 //! request it owns: when a `/v3` answer lets it fall back to the legacy
-//! route ([`read_v3`]), and the anchor it verifies under once it has
-//! followed that anchor's succession chain ([`FollowedAnchor`]).
+//! route ([`read_v3_sticky`], with the routes it already verified in
+//! [`V3Seen`]), and the anchor it verifies under once it has followed that
+//! anchor's succession chain ([`FollowedAnchor`]).
 //!
-//! The Rust SDK, the exit and the app read the same documents, so both
+//! The Rust SDK, the exit and the app read the same documents, so these
 //! rules live here once and each consumer adds only its HTTP glue. They sit
 //! in the contract and not in the SDK because the exit, which reads its
 //! revocation list through the same rule, never depends on the SDK.
@@ -18,13 +19,25 @@
 //! refusal, because falling back on it would hand whoever can spoil a `/v3`
 //! answer a downgrade to the route the client is leaving.
 //!
+//! # The fallback is sticky
+//!
+//! The `404` fallback holds only until the client has verified a document
+//! from that route. From then on [`read_v3_sticky`] refuses a `404` there
+//! ([`V3Refusal::Withdrawn`]), with the mark kept per route in [`V3Seen`]
+//! and persisted where the client already persists state. The mark only
+//! rises, as every security floor a client holds. The API never withdraws a
+//! `/v3` route it has served, so a `404` after a verified document comes
+//! from a party able to break the transport, the attacker the hybrid
+//! signatures are there for. [`read_v3`] and [`falls_back_to_legacy`] are
+//! the unmarked rule, kept for the callers that hold no [`V3Seen`] yet.
+//!
 //! # Following the anchor
 //!
 //! A client starts from the anchor its build ships
 //! ([`FollowedAnchor::shipped`]), replays the statements it persisted
 //! ([`FollowedAnchor::restore`]), and verifies every `/v3` document under
-//! [`FollowedAnchor::trust`]. At start, and whenever [`read_v3`] answers
-//! [`V3Refusal::Document`], it fetches
+//! [`FollowedAnchor::trust`]. At start, and whenever [`read_v3_sticky`] (or
+//! [`read_v3`]) answers [`V3Refusal::Document`], it fetches
 //! [`ANCHOR_SUCCESSION_PATH_V3`](crate::product::ANCHOR_SUCCESSION_PATH_V3)
 //! and hands the chain to [`FollowedAnchor::apply_chain`]. When the outcome
 //! says [`Followed::advanced`], it persists [`FollowedAnchor::persisted`]
@@ -37,8 +50,8 @@
 //! replaces, so the persisted form is public data: it holds no secret, and a
 //! tampered copy only fails its replay.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use warrenguard_suite::signature::{
@@ -52,6 +65,10 @@ use crate::product::{AnchorSuccessionChain, AnchorTable, AnchorTableError};
 /// Whether a `/v3` route that answered `status` lets the client read the
 /// legacy route instead: only a `404`, the answer of an API that does not
 /// serve the route.
+///
+/// This is the unmarked rule: it does not know whether the client verified
+/// a document from the route before. A client that keeps a [`V3Seen`] reads
+/// through [`read_v3_sticky`], which refuses that `404` on a marked route.
 #[must_use]
 pub const fn falls_back_to_legacy(status: u16) -> bool {
     status == 404
@@ -63,7 +80,8 @@ pub const fn falls_back_to_legacy(status: u16) -> bool {
 pub enum V3Read<T, E> {
     /// A `200` whose document verified.
     Verified(T),
-    /// A `404`: read the legacy route.
+    /// A `404` on a route this client never verified a document from: read
+    /// the legacy route.
     FallBack,
     /// Anything else. The client keeps what it holds and never reads the
     /// legacy route on it.
@@ -81,6 +99,12 @@ pub enum V3Refusal<E> {
     /// the document. The client follows the anchor's succession and, if it
     /// advanced, verifies once more.
     Document(E),
+    /// A `404` on a route this client has verified a `/v3` document from
+    /// ([`read_v3_sticky`]). Only a party able to break the transport turns
+    /// a served `/v3` route into a `404`, so the client keeps what it holds
+    /// and reads no legacy route. The anchor is not in question: the client
+    /// does not follow its succession on this refusal.
+    Withdrawn,
 }
 
 impl<E: fmt::Display> fmt::Display for V3Refusal<E> {
@@ -88,6 +112,7 @@ impl<E: fmt::Display> fmt::Display for V3Refusal<E> {
         match self {
             Self::Status(status) => write!(f, "/v3 route answered status {status}"),
             Self::Document(_) => f.write_str("/v3 document refused"),
+            Self::Withdrawn => f.write_str("/v3 route answered 404 after a verified document"),
         }
     }
 }
@@ -95,7 +120,7 @@ impl<E: fmt::Display> fmt::Display for V3Refusal<E> {
 impl<E: std::error::Error + 'static> std::error::Error for V3Refusal<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Status(_) => None,
+            Self::Status(_) | Self::Withdrawn => None,
             Self::Document(refusal) => Some(refusal),
         }
     }
@@ -104,6 +129,10 @@ impl<E: std::error::Error + 'static> std::error::Error for V3Refusal<E> {
 /// Classify the answer of a `/v3` document route: `verify` (one of the
 /// `/v3` verifiers, under [`FollowedAnchor::trust`]) runs on the body of a
 /// `200` only.
+///
+/// This is the unmarked rule, for a caller that keeps no [`V3Seen`] yet: a
+/// `404` always falls back here. [`read_v3_sticky`] is the read every client
+/// moves to.
 pub fn read_v3<T, E>(
     status: u16,
     body: &str,
@@ -119,6 +148,161 @@ pub fn read_v3<T, E>(
         Ok(document) => V3Read::Verified(document),
         Err(refusal) => V3Read::Refused(V3Refusal::Document(refusal)),
     }
+}
+
+/// The prefix of the anchor succession routes
+/// ([`ANCHOR_SUCCESSION_PATH_V3`](crate::product::ANCHOR_SUCCESSION_PATH_V3)),
+/// which serve no document.
+const SUCCESSION_ROUTE_PREFIX: &str = "/v3/anchors/";
+
+/// Whether `route` can carry a mark: a `/v3` route path, without query or
+/// fragment, that is not a succession route.
+fn is_document_route(route: &str) -> bool {
+    route.starts_with("/v3/")
+        && !route.starts_with(SUCCESSION_ROUTE_PREFIX)
+        && !route.contains(['?', '#'])
+}
+
+/// The `/v3` document routes this client has verified a document from: one
+/// mark per route, keyed by the route path the code names (for example
+/// `/v3/exits` or `/v3/multihop/directory`), never one mark for every
+/// route. A marked route answering `404` is refused by [`read_v3_sticky`].
+///
+/// The set only grows, like every security floor a client holds: a mark is
+/// set by a document [`read_v3_sticky`] verified, or by [`Self::restore`]
+/// from this client's own record, and nothing clears one. The succession
+/// routes
+/// ([`ANCHOR_SUCCESSION_PATH_V3`](crate::product::ANCHOR_SUCCESSION_PATH_V3))
+/// serve no document and never get a mark: their `404` keeps meaning that
+/// the anchor never rotated.
+///
+/// Marks are per API, not per host: the alternative hosts of the fallback
+/// sequence front the same API and share one set. A client that can switch
+/// between APIs (prod, beta, a development override) keeps one set per API,
+/// or a mark of one would refuse a `404` of the other.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct V3Seen {
+    routes: BTreeSet<String>,
+}
+
+impl V3Seen {
+    /// No route seen: the state of a client that persists none yet, and of
+    /// one whose persisted marks cannot be read.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether this client has verified a document from `route`.
+    #[must_use]
+    pub fn is_seen(&self, route: &str) -> bool {
+        self.routes.contains(route)
+    }
+
+    /// The form a client persists, where it already persists state (app
+    /// settings, the SDK's store, the exit's state directory): the marked
+    /// route paths, sorted. They are public and hold no secret. A client
+    /// that cannot write them keeps the set in memory for the process.
+    #[must_use]
+    pub fn persisted(&self) -> Vec<String> {
+        self.routes.iter().cloned().collect()
+    }
+
+    /// Add the marks of a [`Self::persisted`] form, at start. Marks already
+    /// held stay, so a restore only adds. A `/v3` route this build does not
+    /// read is kept, so a downgraded build hands the marks of a later one
+    /// back when it is upgraded again; an entry no read could have marked (a
+    /// succession route, a URL, a query) is left out. A persisted form that
+    /// cannot be read counts as no mark: the client restores nothing and the
+    /// next verified document marks its route again.
+    pub fn restore<S: AsRef<str>>(&mut self, persisted: &[S]) {
+        self.routes.extend(
+            persisted
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|route| is_document_route(route))
+                .map(str::to_owned),
+        );
+    }
+
+    /// Mark `route`, answering whether the mark is new.
+    fn mark(&mut self, route: &str) -> bool {
+        if self.routes.contains(route) {
+            return false;
+        }
+        self.routes.insert(route.to_owned())
+    }
+}
+
+/// What [`read_v3_sticky`] returns.
+#[derive(Debug)]
+#[must_use]
+#[non_exhaustive]
+pub struct StickyRead<T, E> {
+    /// What the client does with the answer, as [`read_v3`] says it, except
+    /// that a `404` on a marked route is [`V3Refusal::Withdrawn`].
+    pub read: V3Read<T, E>,
+    /// This read set the mark of its route: the client persists
+    /// [`V3Seen::persisted`]. False when the route was already marked, so a
+    /// client writes its store only when the set changed.
+    pub marked: bool,
+}
+
+/// Read the answer of the `/v3` document route `route` under the sticky
+/// rule: once this client has verified a document from `route`, a later
+/// `404` there is [`V3Refusal::Withdrawn`], never a fallback to the legacy
+/// route. Before that first verified document, and on any other route, the
+/// rule is [`read_v3`]'s.
+///
+/// The reason: the API never withdraws a `/v3` route it has served (its
+/// server anchor stays installed), so the one party that can turn a `/v3`
+/// answer this client verified into a `404` is one that can break the
+/// transport, which is exactly the attacker the hybrid signatures exist
+/// for; a fallback would hand it the legacy route those signatures do not
+/// cover. A client therefore keeps what it holds on that refusal, as on any
+/// other, and reads no legacy route. The price is on the server: an API
+/// that loses its anchor, or is rolled back below `/v3`, leaves every
+/// marked client on what it holds for every marked route until `/v3` is
+/// served again.
+///
+/// `route` is the route path as the code names it, without host or query,
+/// so one route keeps one mark: the `*_PATH_V3` constants of
+/// `warren-discovery-core` (`RELAY_LIST_PATH_V3`, `NOTICES_PATH_V3`,
+/// `MULTIHOP_DIRECTORY_PATH_V3`, ...) and the revocation list's
+/// `CRL_PATH_V3`. A succession route gets no mark and reads as [`read_v3`]
+/// does. `verify` is the document's `/v3` verifier followed by the client's
+/// acceptance policy (freshness, floors): the route is marked only on a
+/// document both accepted, so a document the policy refuses must be an
+/// `Err` and sets no mark. A fallback or a refused read never marks.
+///
+/// [`read_v3`] and [`falls_back_to_legacy`] remain the unmarked rule, for
+/// callers that keep no mark yet.
+pub fn read_v3_sticky<T, E>(
+    seen: &mut V3Seen,
+    route: &str,
+    status: u16,
+    body: &str,
+    verify: impl FnOnce(&str) -> Result<T, E>,
+) -> StickyRead<T, E> {
+    debug_assert!(
+        route.starts_with("/v3/") && !route.contains(['?', '#']),
+        "read_v3_sticky takes a /v3 route path, without host, query or fragment"
+    );
+    if !is_document_route(route) {
+        return StickyRead {
+            read: read_v3(status, body, verify),
+            marked: false,
+        };
+    }
+    if falls_back_to_legacy(status) && seen.is_seen(route) {
+        return StickyRead {
+            read: V3Read::Refused(V3Refusal::Withdrawn),
+            marked: false,
+        };
+    }
+    let read = read_v3(status, body, verify);
+    let marked = matches!(read, V3Read::Verified(_)) && seen.mark(route);
+    StickyRead { read, marked }
 }
 
 /// What [`FollowedAnchor::apply_chain`] or [`FollowedAnchor::restore`] did
@@ -468,5 +652,202 @@ mod tests {
                 statements_hex: Vec::new(),
             }
         );
+    }
+
+    const EXITS: &str = "/v3/exits";
+    const NOTICES: &str = "/v3/notices";
+
+    /// A sticky read of `route` whose verifier accepts any body.
+    fn sticky_ok(seen: &mut V3Seen, route: &str, status: u16) -> StickyRead<usize, ()> {
+        read_v3_sticky(seen, route, status, "body", |raw| Ok(raw.len()))
+    }
+
+    /// A sticky read of `route` whose verifier refuses any body.
+    fn sticky_refused(seen: &mut V3Seen, route: &str, status: u16) -> StickyRead<usize, ()> {
+        read_v3_sticky(seen, route, status, "forged", |_| Err(()))
+    }
+
+    #[test]
+    fn a_404_after_a_verified_document_on_its_route_is_refused_and_never_a_fallback() {
+        let mut seen = V3Seen::new();
+        let first = sticky_ok(&mut seen, EXITS, 200);
+        assert!(matches!(first.read, V3Read::Verified(4)));
+        assert!(first.marked, "the first verified document marks its route");
+
+        let later: StickyRead<usize, ()> = read_v3_sticky(&mut seen, EXITS, 404, "", |_| {
+            panic!("a 404 has no document")
+        });
+        assert!(
+            matches!(later.read, V3Read::Refused(V3Refusal::Withdrawn)),
+            "{:?}",
+            later.read
+        );
+        assert!(!later.marked);
+        assert!(seen.is_seen(EXITS), "a refusal clears no mark");
+    }
+
+    #[test]
+    fn a_404_before_any_verified_document_still_falls_back() {
+        let mut seen = V3Seen::new();
+        let read: StickyRead<(), ()> = read_v3_sticky(&mut seen, EXITS, 404, "", |_| {
+            panic!("a 404 has no document")
+        });
+        assert!(matches!(read.read, V3Read::FallBack), "{:?}", read.read);
+        assert!(!read.marked);
+        assert!(seen.persisted().is_empty());
+    }
+
+    #[test]
+    fn a_marked_route_reads_every_other_answer_as_the_unmarked_rule_does() {
+        let mut seen = V3Seen::new();
+        assert!(sticky_ok(&mut seen, EXITS, 200).marked);
+
+        let again = sticky_ok(&mut seen, EXITS, 200);
+        assert!(matches!(again.read, V3Read::Verified(4)));
+        assert!(!again.marked, "a mark already set is no change to persist");
+
+        let status = sticky_ok(&mut seen, EXITS, 503);
+        assert!(matches!(
+            status.read,
+            V3Read::Refused(V3Refusal::Status(503))
+        ));
+        let forged = sticky_refused(&mut seen, EXITS, 200);
+        assert!(matches!(
+            forged.read,
+            V3Read::Refused(V3Refusal::Document(()))
+        ));
+        assert!(!status.marked && !forged.marked);
+    }
+
+    #[test]
+    fn a_refused_or_fallback_read_sets_no_mark() {
+        let mut seen = V3Seen::new();
+        for read in [
+            sticky_refused(&mut seen, EXITS, 200),
+            sticky_ok(&mut seen, EXITS, 500),
+            sticky_ok(&mut seen, EXITS, 403),
+            sticky_ok(&mut seen, EXITS, 404),
+        ] {
+            assert!(!read.marked, "{:?}", read.read);
+        }
+        assert!(!seen.is_seen(EXITS));
+        assert!(seen.persisted().is_empty());
+        let after = sticky_ok(&mut seen, EXITS, 404);
+        assert!(matches!(after.read, V3Read::FallBack), "{:?}", after.read);
+    }
+
+    #[test]
+    fn the_mark_of_one_route_does_not_affect_another() {
+        let mut seen = V3Seen::new();
+        assert!(sticky_ok(&mut seen, EXITS, 200).marked);
+        let other = sticky_ok(&mut seen, NOTICES, 404);
+        assert!(matches!(other.read, V3Read::FallBack), "{:?}", other.read);
+        assert!(!seen.is_seen(NOTICES));
+        assert_eq!(seen.persisted(), vec![EXITS.to_owned()]);
+    }
+
+    #[test]
+    fn the_mark_survives_a_restart_through_its_persisted_form() {
+        let mut seen = V3Seen::new();
+        assert!(sticky_ok(&mut seen, NOTICES, 200).marked);
+        assert!(sticky_ok(&mut seen, EXITS, 200).marked);
+        let persisted = seen.persisted();
+        assert_eq!(persisted, vec![EXITS.to_owned(), NOTICES.to_owned()]);
+
+        let mut restarted = V3Seen::new();
+        restarted.restore(&persisted);
+        for route in [EXITS, NOTICES] {
+            let read = sticky_ok(&mut restarted, route, 404);
+            assert!(
+                matches!(read.read, V3Read::Refused(V3Refusal::Withdrawn)),
+                "{route}: {:?}",
+                read.read
+            );
+        }
+        assert_eq!(restarted, seen);
+    }
+
+    #[test]
+    fn the_persisted_form_is_sorted_and_keeps_routes_this_build_does_not_know() {
+        let mut seen = V3Seen::new();
+        seen.restore(&[
+            "/v3/a-route-of-a-later-build".to_owned(),
+            NOTICES.to_owned(),
+            EXITS.to_owned(),
+            NOTICES.to_owned(),
+        ]);
+        assert_eq!(
+            seen.persisted(),
+            vec![
+                "/v3/a-route-of-a-later-build".to_owned(),
+                EXITS.to_owned(),
+                NOTICES.to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_restore_only_adds_marks() {
+        let mut seen = V3Seen::new();
+        assert!(sticky_ok(&mut seen, EXITS, 200).marked);
+        seen.restore::<&str>(&[]);
+        seen.restore(&[NOTICES.to_owned()]);
+        assert_eq!(seen.persisted(), vec![EXITS.to_owned(), NOTICES.to_owned()]);
+        let restored_route = sticky_ok(&mut seen, NOTICES, 200);
+        assert!(
+            !restored_route.marked,
+            "a restored mark is no change to persist"
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_refusal_says_so_and_has_no_source() {
+        use std::error::Error as _;
+
+        let withdrawn: V3Refusal<FollowError> = V3Refusal::Withdrawn;
+        assert_eq!(
+            withdrawn.to_string(),
+            "/v3 route answered 404 after a verified document"
+        );
+        assert!(withdrawn.source().is_none());
+    }
+
+    #[test]
+    fn a_succession_route_never_gets_a_mark_and_its_404_keeps_meaning_never_rotated() {
+        let succession = crate::product::ANCHOR_SUCCESSION_PATH_V3.replace("{anchor}", "server");
+        assert!(succession.starts_with(SUCCESSION_ROUTE_PREFIX));
+
+        let mut seen = V3Seen::new();
+        let read = sticky_ok(&mut seen, &succession, 200);
+        assert!(matches!(read.read, V3Read::Verified(4)));
+        assert!(!read.marked);
+        assert!(seen.persisted().is_empty());
+
+        seen.restore(&[succession.as_str()]);
+        assert!(seen.persisted().is_empty());
+        let after = sticky_ok(&mut seen, &succession, 404);
+        assert!(matches!(after.read, V3Read::FallBack), "{:?}", after.read);
+    }
+
+    #[test]
+    fn a_restore_leaves_out_what_no_read_could_have_marked() {
+        let mut seen = V3Seen::new();
+        seen.restore(&[
+            "/v3/anchors/server/succession",
+            "https://api.example/v3/exits",
+            "/v3/exits?since=1",
+            "/v3/exits#top",
+            "/v1/notices",
+            "",
+            EXITS,
+        ]);
+        assert_eq!(seen.persisted(), vec![EXITS.to_owned()]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "takes a /v3 route path")]
+    fn a_url_in_place_of_a_route_path_is_a_caller_bug() {
+        let _ = sticky_ok(&mut V3Seen::new(), "https://api.example/v3/exits", 200);
     }
 }

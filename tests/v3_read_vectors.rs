@@ -5,7 +5,10 @@
 use serde_json::Value;
 use warren_contract::envelope::{EnvelopeError, EnvelopeTrust, verify_document};
 use warren_contract::product::AnchorSuccessionChain;
-use warren_contract::v3_read::{FollowError, Followed, FollowedAnchor, V3Read, V3Refusal, read_v3};
+use warren_contract::v3_read::{
+    FollowError, Followed, FollowedAnchor, StickyRead, V3Read, V3Refusal, V3Seen, read_v3,
+    read_v3_sticky,
+};
 use warrenguard_suite::signature::{
     AnchorKey, KeyPurpose, PublicKey, SignatureSet, SuccessionError, TrustAnchor, UncoveredReason,
 };
@@ -195,6 +198,50 @@ fn every_signed_envelope_answered_200_is_verified_or_refused_never_a_fallback() 
         };
         assert_eq!(got, text(&case["verdict"]), "{name}");
     }
+}
+
+#[test]
+fn only_a_verified_signed_envelope_marks_its_route_and_a_later_404_there_is_refused() {
+    let data = vector("signed_envelope_v1.json");
+    let schema = text(&data["expected_schema"]);
+    let route = "/v3/exits";
+    let mut forged_seen = 0;
+    let mut verified_seen = 0;
+    for case in data["cases"].as_array().expect("cases") {
+        let name = text(&case["name"]);
+        let trust = EnvelopeTrust {
+            anchor: TrustAnchor::new(b"warren/vectors/anchor".to_vec(), 1, keys(&data["anchor"])),
+            row: row(&case["row"]),
+        };
+        let mut seen = V3Seen::new();
+        let read = read_v3_sticky(&mut seen, route, 200, text(&case["envelope_json"]), |raw| {
+            verify_document::<Value>(raw, schema, &trust)
+        });
+        let later: StickyRead<(), ()> = read_v3_sticky(&mut seen, route, 404, "", |_| {
+            panic!("a 404 has no document")
+        });
+        if text(&case["verdict"]) == "ok" {
+            verified_seen += 1;
+            assert!(matches!(read.read, V3Read::Verified(_)), "{name}");
+            assert!(read.marked, "{name}");
+            assert_eq!(seen.persisted(), vec![route.to_owned()], "{name}");
+            assert!(
+                matches!(later.read, V3Read::Refused(V3Refusal::Withdrawn)),
+                "{name}: {:?}",
+                later.read
+            );
+        } else {
+            forged_seen += 1;
+            assert!(
+                matches!(read.read, V3Read::Refused(V3Refusal::Document(_))),
+                "{name}"
+            );
+            assert!(!read.marked, "{name}");
+            assert!(seen.persisted().is_empty(), "{name}");
+            assert!(matches!(later.read, V3Read::FallBack), "{name}");
+        }
+    }
+    assert!(verified_seen > 0 && forged_seen > 0);
 }
 
 #[test]
