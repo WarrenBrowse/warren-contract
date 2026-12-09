@@ -378,6 +378,53 @@ impl TryFrom<&str> for PubkeySs58 {
 
 validated_string_impls!(PubkeySs58);
 
+/// A Warren account address in either form, `wb…` or `wq…`
+/// ([`crate::ss58::AccountAddress`]), for a member that names an account
+/// rather than a key, such as an admin listing. Never a member an exit
+/// reads: an exit admits by Ed25519 key, and an exit built before `wq…`
+/// addresses refuses a payload that carries one where it reads a
+/// [`PubkeySs58`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct AccountSs58(String);
+
+impl TryFrom<&str> for AccountSs58 {
+    type Error = ValidationError;
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        if crate::ss58::AccountAddress::decode(s).is_ok() {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(ValidationError::InvalidPubkeySs58(crate::redact(s)))
+        }
+    }
+}
+
+validated_string_impls!(AccountSs58);
+
+/// A key-set account address (`wq…`): the hash of an account's first key
+/// set, with no Ed25519 key behind it. The subscriber feeds carry these
+/// accounts in members of their own, typed with this so a `wb…` key never
+/// lands there and a `wq…` address never lands in a [`PubkeySs58`] member.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct KeySetAddressSs58(String);
+
+impl TryFrom<&str> for KeySetAddressSs58 {
+    type Error = ValidationError;
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        if matches!(
+            crate::ss58::AccountAddress::decode(s),
+            Ok(crate::ss58::AccountAddress::KeySet(_))
+        ) {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(ValidationError::InvalidPubkeySs58(crate::redact(s)))
+        }
+    }
+}
+
+validated_string_impls!(KeySetAddressSs58);
+
 /// ISO 3166-1 alpha-2 country code (2 ASCII letters, uppercased on
 /// construction so the lookup is canonical).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -939,6 +986,15 @@ pub struct ActiveSubscribersResponse {
     /// ignore those entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_overrides: Option<Vec<SubscriberRateOverride>>,
+    /// Subscribers whose address is a key set (`wq…`), with `expires_at >
+    /// now_unix_secs`, sorted ascending; absent when empty. A member of
+    /// their own, so an exit built before key-set addresses, which reads
+    /// [`Self::active_pubkeys`] as `wb…` keys and ignores the members it
+    /// does not know, keeps reading the feed. Such an account has no
+    /// Ed25519 key to admit: its sessions come in on anonymous tokens, and
+    /// an exit admits no key for these entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_keyset_accounts: Vec<KeySetAddressSs58>,
 }
 
 /// One per-wallet bandwidth override in
@@ -984,6 +1040,24 @@ pub struct SubscribersDeltaResponse {
     /// when `added`/`removed` are empty. Absent = no cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_rate_bps: Option<u64>,
+    /// New subscriptions of key-set accounts (`wq…`), in their own member
+    /// for the reason given on
+    /// [`ActiveSubscribersResponse::active_keyset_accounts`]; absent when
+    /// empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_keyset_accounts: Vec<KeySetAccountAdd>,
+    /// Retired key-set accounts (`wq…`); absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_keyset_accounts: Vec<KeySetAddressSs58>,
+}
+
+/// One added entry in [`SubscribersDeltaResponse::added_keyset_accounts`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeySetAccountAdd {
+    /// The account's address (`wq…`).
+    pub address: KeySetAddressSs58,
+    /// Unix epoch seconds at which the subscription expires.
+    pub expires_at: u64,
 }
 
 /// One added entry in [`SubscribersDeltaResponse::added`]. We carry
@@ -1873,8 +1947,8 @@ pub struct EnrollExitResponse {
 /// Admin row of one subscription.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminSubscriptionRow {
-    /// Subscriber SS58 address (`wb…`).
-    pub pubkey_ss58: PubkeySs58,
+    /// Subscriber account address, `wb…` or `wq…`.
+    pub pubkey_ss58: AccountSs58,
     /// Unix epoch seconds of expiry.
     pub expires_at: u64,
     /// Server-derived activity flag (`expires_at > now`).
@@ -2215,8 +2289,8 @@ pub struct AdminVoucherRow {
     pub redeemed_at: Option<u64>,
     /// Whether someone has claimed it.
     pub is_redeemed: bool,
-    /// Redeeming wallet SS58 address (`wb…`) if redeemed.
-    pub redeemed_by_pubkey_ss58: Option<PubkeySs58>,
+    /// Redeeming account address (`wb…` or `wq…`) if redeemed.
+    pub redeemed_by_pubkey_ss58: Option<AccountSs58>,
     /// `Some(unix)` once the admin cancelled the voucher; future
     /// `/v1/register` attempts with the matching secret return 410.
     /// `#[serde(default)]` keeps wire-compat with older servers that
@@ -3026,8 +3100,8 @@ pub struct ReferralStatusResponse {
 /// Admin row of one referral code.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminReferralRow {
-    /// Referrer wallet SS58 address (`wb…`).
-    pub owner_pubkey_ss58: PubkeySs58,
+    /// Referrer account address (`wb…` or `wq…`).
+    pub owner_pubkey_ss58: AccountSs58,
     /// Code string (`wref-<16hex>`).
     pub code: String,
     /// Unix seconds at creation.
@@ -5813,7 +5887,7 @@ mod tests {
     fn admin_subscribers_page_response_round_trips_with_echoed_paging() {
         let page = AdminSubscribersPageResponse {
             subscribers: vec![AdminSubscriptionRow {
-                pubkey_ss58: PubkeySs58::try_from(crate::ss58::encode(&[0x11; 32]))
+                pubkey_ss58: AccountSs58::try_from(crate::ss58::encode(&[0x11; 32]))
                     .expect("valid SS58"),
                 expires_at: 1_800_000_000,
                 is_active: true,
@@ -5841,7 +5915,7 @@ mod tests {
     fn subscriber_detail_fixture() -> AdminSubscriberDetailResponse {
         AdminSubscriberDetailResponse {
             subscription: AdminSubscriptionRow {
-                pubkey_ss58: PubkeySs58::try_from(crate::ss58::encode(&[0x22; 32]))
+                pubkey_ss58: AccountSs58::try_from(crate::ss58::encode(&[0x22; 32]))
                     .expect("valid SS58"),
                 expires_at: 1_800_000_000,
                 is_active: true,
@@ -5854,7 +5928,7 @@ mod tests {
                 redeemed_at: Some(1_700_000_500),
                 is_redeemed: true,
                 redeemed_by_pubkey_ss58: Some(
-                    PubkeySs58::try_from(crate::ss58::encode(&[0x22; 32])).expect("valid SS58"),
+                    AccountSs58::try_from(crate::ss58::encode(&[0x22; 32])).expect("valid SS58"),
                 ),
                 cancelled_at: None,
                 max_redemptions: Some(1),
@@ -7812,5 +7886,123 @@ mod pf_accountability_tests {
             !json.contains("client_pubkey"),
             "the mirror never binds a port to an account: {json}"
         );
+    }
+}
+
+/// The subscriber feeds with a key-set account (`wq…`), replayed through
+/// the shapes an exit built before key-set addresses deserializes: the
+/// members of that release, copied here as they were, with `PubkeySs58`
+/// for every key member and no `deny_unknown_fields`.
+#[cfg(test)]
+mod keyset_accounts_in_the_feeds {
+    use serde::Deserialize;
+
+    use super::{
+        AccountSs58, ActiveSubscribersResponse, KeySetAccountAdd, KeySetAddressSs58, PubkeySs58,
+        SubscriberDeltaAdd, SubscriberRateOverride, SubscribersDeltaResponse,
+    };
+    use crate::ss58::AccountAddress;
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct OldActiveSubscribersResponse {
+        generation: u64,
+        now_unix_secs: u64,
+        active_pubkeys: Vec<PubkeySs58>,
+        #[serde(default)]
+        default_rate_bps: Option<u64>,
+        #[serde(default)]
+        rate_overrides: Option<Vec<SubscriberRateOverride>>,
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct OldSubscribersDeltaResponse {
+        from_generation: u64,
+        to_generation: u64,
+        now_unix_secs: u64,
+        added: Vec<SubscriberDeltaAdd>,
+        removed: Vec<PubkeySs58>,
+        #[serde(default)]
+        default_rate_bps: Option<u64>,
+    }
+
+    fn wb() -> PubkeySs58 {
+        PubkeySs58::try_from(crate::ss58::encode(&[0xa1; 32])).expect("wb")
+    }
+
+    fn wq() -> KeySetAddressSs58 {
+        KeySetAddressSs58::try_from(AccountAddress::KeySet([0x5c; 32]).encode()).expect("wq")
+    }
+
+    #[test]
+    fn an_exit_built_before_keyset_addresses_still_reads_the_snapshot() {
+        let feed = ActiveSubscribersResponse {
+            generation: 3,
+            now_unix_secs: 1_000,
+            active_pubkeys: vec![wb()],
+            default_rate_bps: None,
+            rate_overrides: None,
+            active_keyset_accounts: vec![wq()],
+        };
+        let json = serde_json::to_string(&feed).expect("serialize");
+        let old: OldActiveSubscribersResponse =
+            serde_json::from_str(&json).expect("the old exit reads the new snapshot");
+        assert_eq!(old.active_pubkeys, vec![wb()]);
+        let new: ActiveSubscribersResponse = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(new, feed);
+    }
+
+    #[test]
+    fn an_exit_built_before_keyset_addresses_still_reads_the_delta() {
+        let feed = SubscribersDeltaResponse {
+            from_generation: 1,
+            to_generation: 3,
+            now_unix_secs: 1_000,
+            added: vec![SubscriberDeltaAdd {
+                pubkey_ss58: wb(),
+                expires_at: 5_000,
+                rate_bps: None,
+            }],
+            removed: Vec::new(),
+            default_rate_bps: None,
+            added_keyset_accounts: vec![KeySetAccountAdd {
+                address: wq(),
+                expires_at: 5_000,
+            }],
+            removed_keyset_accounts: vec![wq()],
+        };
+        let json = serde_json::to_string(&feed).expect("serialize");
+        let old: OldSubscribersDeltaResponse =
+            serde_json::from_str(&json).expect("the old exit reads the new delta");
+        assert_eq!(old.added.len(), 1);
+        assert!(old.removed.is_empty());
+        let new: SubscribersDeltaResponse = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(new, feed);
+    }
+
+    #[test]
+    fn a_wq_address_is_no_key_and_a_wb_key_is_no_keyset_account() {
+        let wq = AccountAddress::KeySet([0x5c; 32]).encode();
+        let wb = crate::ss58::encode(&[0xa1; 32]);
+        assert!(PubkeySs58::try_from(wq.as_str()).is_err());
+        assert!(KeySetAddressSs58::try_from(wb.as_str()).is_err());
+        assert!(AccountSs58::try_from(wq.as_str()).is_ok());
+        assert!(AccountSs58::try_from(wb.as_str()).is_ok());
+        assert!(AccountSs58::try_from("wbnot-an-address").is_err());
+    }
+
+    #[test]
+    fn empty_keyset_members_keep_the_old_bytes() {
+        let feed = ActiveSubscribersResponse {
+            generation: 3,
+            now_unix_secs: 1_000,
+            active_pubkeys: vec![wb()],
+            default_rate_bps: None,
+            rate_overrides: None,
+            active_keyset_accounts: Vec::new(),
+        };
+        let json = serde_json::to_string(&feed).expect("serialize");
+        assert!(!json.contains("keyset"), "{json}");
     }
 }

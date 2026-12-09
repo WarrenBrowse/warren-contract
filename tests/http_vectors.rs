@@ -878,6 +878,7 @@ fn active_subscribers_response_without_rates_matches_legacy_bytes() {
         active_pubkeys: vec![PubkeySs58::try_from(addr.clone()).unwrap()],
         default_rate_bps: None,
         rate_overrides: None,
+        active_keyset_accounts: vec![],
     };
     assert_eq!(
         json(&resp),
@@ -903,6 +904,7 @@ fn active_subscribers_response_carries_default_rate_and_overrides() {
             pubkey_ss58: PubkeySs58::try_from(addr.clone()).unwrap(),
             rate_bps: 0,
         }]),
+        active_keyset_accounts: vec![],
     };
     assert_eq!(
         json(&resp),
@@ -948,6 +950,8 @@ fn subscribers_delta_response_carries_default_rate_and_per_entry_override() {
         }],
         removed: vec![],
         default_rate_bps: Some(20_000_000),
+        added_keyset_accounts: vec![],
+        removed_keyset_accounts: vec![],
     };
     assert_eq!(
         json(&resp),
