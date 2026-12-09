@@ -83,8 +83,8 @@ pub use multihop_directory::{
     verify_multihop_directory, verify_multihop_directory_any,
 };
 pub use multihop_directory_v3::{
-    DirectoryBodyError, DirectoryChainV3, DirectoryTrustError, DirectoryTrustV3, DirectoryV3Error,
-    JsonTypedKey, MULTIHOP_DIRECTORY_PATH_V3, MULTIHOP_RELAY_DIRECTORY_PATH_V3,
+    ClientFloorV3, DirectoryBodyError, DirectoryChainV3, DirectoryTrustError, DirectoryTrustV3,
+    DirectoryV3Error, JsonTypedKey, MULTIHOP_DIRECTORY_PATH_V3, MULTIHOP_RELAY_DIRECTORY_PATH_V3,
     MultiHopDirectoryV3, NodeEntryV3, NodeExtrasV3, VerifiedMultiHopDirectoryV3, directory_v3_body,
     mint_chain_v3, sign_directory_v3, verify_multihop_directory_body, verify_multihop_directory_v3,
 };

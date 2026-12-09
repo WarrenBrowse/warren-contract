@@ -206,6 +206,11 @@ pub struct VerifiedMultiHopDirectory {
     /// operational key (a compromised server attempting to inject a node
     /// the offline key never vouched for). Caller should log this.
     pub dropped: usize,
+    /// The floors a `/v3` directory asks clients to dial at, as the server
+    /// envelope carried them; `None` for a `/v1` or `/v2` directory and for
+    /// a `/v3` one without the member. The client raises its own floors from
+    /// it and never lowers them.
+    pub client_floor: Option<crate::multihop_directory_v3::ClientFloorV3>,
 }
 
 impl VerifiedMultiHopDirectory {
@@ -565,6 +570,7 @@ pub fn verify_multihop_directory_any(
         signed_at: signed.signed_at,
         expires_at: signed.expires_at,
         dropped,
+        client_floor: None,
     })
 }
 
@@ -1155,6 +1161,19 @@ pub mod test_helpers {
         signed_at: u64,
         expires_at: u64,
     ) -> String {
+        mint_directory_v3_json_with_floor(signers, generation, signed_at, expires_at, None)
+    }
+
+    /// [`mint_directory_v3_json`] whose server envelope also carries
+    /// `client_floor`.
+    #[must_use]
+    pub fn mint_directory_v3_json_with_floor(
+        signers: &DirectoryV3Signers<'_>,
+        generation: u64,
+        signed_at: u64,
+        expires_at: u64,
+        client_floor: Option<&crate::multihop_directory_v3::ClientFloorV3>,
+    ) -> String {
         let op = signers.operational_legacy;
         let nodes = vec![
             vouched_node(op, 10, "RO", 100),
@@ -1175,12 +1194,18 @@ pub mod test_helpers {
             generation,
             chain_v3: Some(chain),
         };
-        let signed = crate::multihop_directory_v3::sign_directory_v3(
+        let body = crate::multihop_directory_v3::directory_v3_body(
             &draft,
             nodes,
-            &[signers.server],
+            client_floor,
             signed_at,
             expires_at,
+        )
+        .expect("the fixture directory body builds");
+        let signed = crate::envelope::sign_envelope(
+            warren_contract::envelope::schema::MULTIHOP_DIRECTORY_V3,
+            body,
+            &[signers.server],
         )
         .expect("the fixture directory signs");
         serde_json::to_string(&signed).expect("serialize minted directory")

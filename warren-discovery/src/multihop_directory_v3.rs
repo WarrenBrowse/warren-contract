@@ -135,6 +135,37 @@ pub struct NodeEntryV3 {
     pub extra_seal_keys: Vec<JsonTypedKey>,
 }
 
+/// The floors the operator asks every client to dial at, carried in the
+/// `/v3` body under the server envelope's signature.
+///
+/// Both members are optional and an absent one keeps the client's own floor.
+/// The contract only carries them: a client verifies the directory, then
+/// raises its floors from these members and never lowers them, refusing
+/// alone a member it cannot read (an unknown suite id, an unknown name) so
+/// the rest of the directory stays usable. The node list's operational
+/// signature does not cover the member, which the server sets from its own
+/// configuration; the server anchor's envelope does, as it covers every
+/// byte of the body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientFloorV3 {
+    /// The weakest seal suite, by its `KemSuite` registry id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_seal_suite: Option<u16>,
+    /// The weakest TLS key exchange, by its key-exchange floor name
+    /// (`classical`, `hybrid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tls_kx: Option<String>,
+}
+
+impl ClientFloorV3 {
+    /// Whether the floor carries no member; a server serves no
+    /// `client_floor` at all then.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.min_seal_suite.is_none() && self.min_tls_kx.is_none()
+    }
+}
+
 /// The body of a [`schema::MULTIHOP_DIRECTORY_V3`] envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultiHopDirectoryV3 {
@@ -156,6 +187,11 @@ pub struct MultiHopDirectoryV3 {
     pub signed_at: u64,
     /// Unix seconds after which the directory is stale (anti-freeze).
     pub expires_at: u64,
+    /// The floors the operator asks clients to dial at; absent while the
+    /// server sets none, so such a body is the one served before the member
+    /// existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_floor: Option<ClientFloorV3>,
 }
 
 /// Why a `/v3` directory is refused or cannot be minted.
@@ -363,6 +399,7 @@ pub fn verify_multihop_directory_v3(
             signed_at: body.signed_at,
             expires_at: body.expires_at,
             dropped,
+            client_floor: body.client_floor,
         },
         descriptors: kept_descriptors,
         operational_keys,
@@ -494,12 +531,13 @@ pub fn sign_directory_v3(
     signed_at: u64,
     expires_at: u64,
 ) -> Result<SignedEnvelope, DirectoryV3Error> {
-    let body = directory_v3_body(draft, served, signed_at, expires_at)?;
+    let body = directory_v3_body(draft, served, None, signed_at, expires_at)?;
     Ok(sign_envelope(schema::MULTIHOP_DIRECTORY_V3, body, server)?)
 }
 
 /// The body [`sign_directory_v3`] signs, as JSON text, for a server that
-/// signs it through its own envelope cache.
+/// signs it through its own envelope cache, carrying `client_floor` when it
+/// holds a member. An empty or absent floor serves no `client_floor`.
 ///
 /// # Errors
 ///
@@ -507,6 +545,7 @@ pub fn sign_directory_v3(
 pub fn directory_v3_body(
     draft: &MultiHopDirectoryDraft,
     served: Vec<NodeEntry>,
+    client_floor: Option<&ClientFloorV3>,
     signed_at: u64,
     expires_at: u64,
 ) -> Result<String, DirectoryV3Error> {
@@ -541,6 +580,7 @@ pub fn directory_v3_body(
         generation: draft.generation,
         signed_at,
         expires_at,
+        client_floor: client_floor.filter(|floor| !floor.is_empty()).cloned(),
     };
     Ok(serde_json::to_string(&body).map_err(EnvelopeError::Body)?)
 }
@@ -906,6 +946,85 @@ mod tests {
             ),
             Err(DirectoryV3Error::NoChain)
         ));
+    }
+
+    fn served_with_floor(fleet: &Fleet, floor: Option<&ClientFloorV3>) -> String {
+        let body = directory_v3_body(
+            &fleet.draft,
+            fleet.draft.nodes.clone(),
+            floor,
+            NOW,
+            NOW + 60,
+        )
+        .unwrap();
+        serde_json::to_string(
+            &sign_envelope(schema::MULTIHOP_DIRECTORY_V3, body, &[&fleet.server]).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn raised() -> ClientFloorV3 {
+        ClientFloorV3 {
+            min_seal_suite: Some(2),
+            min_tls_kx: Some("hybrid".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_signed_client_floor_reaches_the_verified_directory_of_either_reader() {
+        let fleet = fleet();
+        let raw = served_with_floor(&fleet, Some(&raised()));
+        let v3 = verify_multihop_directory_v3(&raw, &fleet.trust()).unwrap();
+        assert_eq!(v3.directory.client_floor, Some(raised()));
+        let cached = verify_multihop_directory_body(&raw, &[], &[], Some(&fleet.trust())).unwrap();
+        assert_eq!(cached.client_floor, Some(raised()));
+    }
+
+    #[test]
+    fn a_server_without_a_floor_serves_the_body_it_served_before_the_member() {
+        let fleet = fleet();
+        for floor in [None, Some(&ClientFloorV3::default())] {
+            let raw = served_with_floor(&fleet, floor);
+            // The signatures are hedged, so the bodies are compared.
+            assert_eq!(
+                SignedEnvelope::parse(&raw).unwrap().body,
+                SignedEnvelope::parse(&fleet.served()).unwrap().body,
+                "no member, the same body bytes"
+            );
+            assert!(!raw.contains("client_floor"));
+            let v3 = verify_multihop_directory_v3(&raw, &fleet.trust()).unwrap();
+            assert_eq!(v3.directory.client_floor, None);
+        }
+    }
+
+    #[test]
+    fn a_client_floor_changed_after_signing_refuses_the_directory() {
+        let fleet = fleet();
+        let raw = served_with_floor(&fleet, Some(&raised()));
+        let lowered = raw.replace(
+            r#"\"min_tls_kx\":\"hybrid\""#,
+            r#"\"min_tls_kx\":\"classical\""#,
+        );
+        assert_ne!(lowered, raw, "the floor sits in the envelope body");
+        assert!(matches!(
+            verify_multihop_directory_v3(&lowered, &fleet.trust()),
+            Err(DirectoryV3Error::Envelope(_))
+        ));
+    }
+
+    #[test]
+    fn a_member_naming_an_unknown_value_keeps_the_directory_usable() {
+        // The contract carries the member; reading the value is the client's,
+        // which refuses that member alone.
+        let fleet = fleet();
+        let unknown = ClientFloorV3 {
+            min_seal_suite: Some(0x7777),
+            min_tls_kx: Some("hybrid-1024".to_owned()),
+        };
+        let raw = served_with_floor(&fleet, Some(&unknown));
+        let v3 = verify_multihop_directory_v3(&raw, &fleet.trust()).unwrap();
+        assert_eq!(v3.directory.nodes.len(), 3);
+        assert_eq!(v3.directory.client_floor, Some(unknown));
     }
 
     #[test]
