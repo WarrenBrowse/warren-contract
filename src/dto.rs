@@ -5005,7 +5005,7 @@ pub struct TokenEpochResponse {
     pub token_key_id: Option<String>,
     /// Machine-readable refusal reason when `issued` is `false`
     /// (`out_of_window` | `not_subscribed` | `already_issued` | `bad_batch` |
-    /// `rate_class`).
+    /// `rate_class` | `account_quota`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject_reason: Option<String>,
     /// Port-entitlement class only: one attribution tag per blind
@@ -5014,6 +5014,12 @@ pub struct TokenEpochResponse {
     /// wire, for session tokens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attribution_tags: Vec<AttributionTag>,
+    /// On a `rate_class` or `account_quota` refusal: how many messages the
+    /// account's batch carries for this epoch, when it differs from the
+    /// directory's `quota_per_epoch` (an operator gave the account a device
+    /// limit of its own). The client blinds that many under `token_key_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<u32>,
 }
 
 /// `GET /v1/tokens/keys` response: the issuer public keys for the currently
@@ -7663,6 +7669,7 @@ mod pf_accountability_tests {
             token_key_id: Some("ab".repeat(32)),
             reject_reason: None,
             attribution_tags: Vec::new(),
+            quota: None,
         };
         let json = serde_json::to_string(&epoch).expect("serialize");
         assert!(
@@ -7683,6 +7690,7 @@ mod pf_accountability_tests {
             token_key_id: Some("ab".repeat(32)),
             reject_reason: None,
             attribution_tags: vec![tag(0x01), tag(0x02)],
+            quota: None,
         };
         let value = serde_json::to_value(&epoch).expect("serialize");
         let tags = value["attribution_tags"].as_array().expect("array");

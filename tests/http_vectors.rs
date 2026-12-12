@@ -2043,6 +2043,37 @@ fn an_epoch_request_names_its_issuer_key_only_when_the_client_chose_one() {
 }
 
 #[test]
+fn an_epoch_refusal_names_the_account_quota_only_when_it_carries_one() {
+    let refused = TokenEpochResponse {
+        epoch: 498112,
+        issued: false,
+        blind_signatures: Vec::new(),
+        token_key_id: Some("22".repeat(32)),
+        reject_reason: Some("account_quota".to_owned()),
+        attribution_tags: Vec::new(),
+        quota: None,
+    };
+    assert_eq!(
+        json(&refused),
+        serde_json::json!({
+            "epoch": 498112,
+            "issued": false,
+            "token_key_id": "22".repeat(32),
+            "reject_reason": "account_quota",
+        }),
+        "a refusal without a quota must stay byte-identical"
+    );
+    let with_quota = TokenEpochResponse {
+        quota: Some(12),
+        ..refused
+    };
+    assert_eq!(json(&with_quota)["quota"], 12);
+    let parsed: TokenEpochResponse =
+        serde_json::from_value(json(&with_quota)).expect("a refusal naming a quota parses");
+    assert_eq!(parsed.quota, Some(12));
+}
+
+#[test]
 fn rate_class_keys_ride_beside_the_one_key_per_epoch() {
     let mut directory = issuer_directory(None);
     assert_eq!(
