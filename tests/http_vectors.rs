@@ -1162,6 +1162,7 @@ fn issuer_directory(route_admission: Option<RouteAdmissionInfo>) -> TokenIssuerD
             not_after: 28_800,
             rate_bps: None,
         }],
+        rate_class_keys: Vec::new(),
         attribution_verifying_key_hex: None,
         route_admission,
     }
@@ -2042,22 +2043,28 @@ fn an_epoch_request_names_its_issuer_key_only_when_the_client_chose_one() {
 }
 
 #[test]
-fn a_directory_key_names_its_rate_class_only_when_it_has_one() {
+fn rate_class_keys_ride_beside_the_one_key_per_epoch() {
     let mut directory = issuer_directory(None);
     assert_eq!(
         json(&directory),
         today_directory_json(),
-        "a default-class key must stay byte-identical"
+        "a directory without rate classes must stay byte-identical"
     );
-    directory.keys.push(TokenIssuerKey {
+    directory.rate_class_keys.push(TokenIssuerKey {
         rate_bps: Some(0),
         ..directory.keys[0].clone()
     });
-    assert_eq!(json(&directory)["keys"][1]["rate_bps"], 0);
+    let wire = json(&directory);
+    assert_eq!(
+        wire["keys"].as_array().map(Vec::len),
+        Some(1),
+        "every deployed client reads one key per epoch from `keys`"
+    );
+    assert_eq!(wire["rate_class_keys"][0]["rate_bps"], 0);
     let parsed: TokenIssuerDirectory =
-        serde_json::from_value(json(&directory)).expect("a classed directory parses");
+        serde_json::from_value(wire).expect("a classed directory parses");
     assert_eq!(parsed.keys[0].rate_bps, None);
-    assert_eq!(parsed.keys[1].rate_bps, Some(0));
+    assert_eq!(parsed.rate_class_keys[0].rate_bps, Some(0));
 }
 
 #[test]

@@ -5036,8 +5036,14 @@ pub struct TokenIssuerDirectory {
     pub quota_per_epoch: u32,
     /// How many epochs ahead of the current one the issuer signs.
     pub prefetch_epochs: u64,
-    /// One key per epoch in the published window.
+    /// One key per epoch in the published window: the default rate class.
     pub keys: Vec<TokenIssuerKey>,
+    /// Session directory only: per epoch, one key per bandwidth rate class
+    /// (each naming its `rate_bps`). Kept out of `keys` so that list stays
+    /// one key per epoch for every client that reads it so; absent when the
+    /// issuer has no class.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rate_class_keys: Vec<TokenIssuerKey>,
     /// Port-entitlement directory only: the Ed25519 key attribution tags
     /// are verified against (decode with
     /// [`crate::pf_attribution::verifying_key`]). Absent for session
@@ -7704,6 +7710,7 @@ mod pf_accountability_tests {
             quota_per_epoch: 5,
             prefetch_epochs: 1,
             keys: Vec::new(),
+            rate_class_keys: Vec::new(),
             attribution_verifying_key_hex: None,
             route_admission: None,
         };
