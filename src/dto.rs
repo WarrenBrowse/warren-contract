@@ -4794,6 +4794,13 @@ pub struct TokenEpochRequest {
     pub epoch: u64,
     /// Base64url (no pad) blinded messages, one per requested token.
     pub blinded: Vec<String>,
+    /// Hex `token_key_id` of the directory key the messages were blinded
+    /// under, when the client chose one. Absent, the issuer signs under the
+    /// epoch's default-class key, which is what an older client blinds for.
+    /// A key that is not the account's rate class is refused `rate_class`,
+    /// the refusal naming the right key in its `token_key_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_key_id: Option<String>,
 }
 
 // ---- Device registry (warren-core doc 115) ----
@@ -4991,11 +4998,14 @@ pub struct TokenEpochResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blind_signatures: Vec<String>,
     /// Hex `token_key_id` the batch was signed under, so the client knows
-    /// which epoch key to finalize/verify against. `None` when not issued.
+    /// which epoch key to finalize/verify against. On a `rate_class`
+    /// refusal, the key the client must blind under instead. `None` on any
+    /// other refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_key_id: Option<String>,
     /// Machine-readable refusal reason when `issued` is `false`
-    /// (`out_of_window` | `not_subscribed` | `already_issued` | `bad_batch`).
+    /// (`out_of_window` | `not_subscribed` | `already_issued` | `bad_batch` |
+    /// `rate_class`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject_reason: Option<String>,
     /// Port-entitlement class only: one attribution tag per blind
@@ -5327,6 +5337,12 @@ pub struct TokenIssuerKey {
     pub not_before: u64,
     /// Exclusive last unix second the key is valid (epoch end).
     pub not_after: u64,
+    /// Session directory only: the bandwidth class a token signed under
+    /// this key runs, in bits per second, `0` for unlimited. Absent on the
+    /// epoch's default-class key, which runs the network default. Each
+    /// epoch lists its default-class key first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_bps: Option<u64>,
 }
 
 #[cfg(test)]

@@ -1160,6 +1160,7 @@ fn issuer_directory(route_admission: Option<RouteAdmissionInfo>) -> TokenIssuerD
             spki_b64: "c3BraQ".to_owned(),
             not_before: 25_200,
             not_after: 28_800,
+            rate_bps: None,
         }],
         attribution_verifying_key_hex: None,
         route_admission,
@@ -2014,10 +2015,57 @@ fn device_rename_shape() {
 }
 
 #[test]
+fn an_epoch_request_names_its_issuer_key_only_when_the_client_chose_one() {
+    let unnamed = TokenEpochRequest {
+        epoch: 498112,
+        blinded: vec!["YmxpbmQ".to_owned()],
+        token_key_id: None,
+    };
+    assert_eq!(
+        json(&unnamed),
+        serde_json::json!({ "epoch": 498112, "blinded": ["YmxpbmQ"] }),
+        "an older client's epoch request must stay byte-identical"
+    );
+    let named = TokenEpochRequest {
+        token_key_id: Some("22".repeat(32)),
+        ..unnamed
+    };
+    assert_eq!(
+        json(&named),
+        serde_json::json!({
+            "epoch": 498112,
+            "blinded": ["YmxpbmQ"],
+            "token_key_id": "22".repeat(32),
+        })
+    );
+    roundtrips(&named);
+}
+
+#[test]
+fn a_directory_key_names_its_rate_class_only_when_it_has_one() {
+    let mut directory = issuer_directory(None);
+    assert_eq!(
+        json(&directory),
+        today_directory_json(),
+        "a default-class key must stay byte-identical"
+    );
+    directory.keys.push(TokenIssuerKey {
+        rate_bps: Some(0),
+        ..directory.keys[0].clone()
+    });
+    assert_eq!(json(&directory)["keys"][1]["rate_bps"], 0);
+    let parsed: TokenIssuerDirectory =
+        serde_json::from_value(json(&directory)).expect("a classed directory parses");
+    assert_eq!(parsed.keys[0].rate_bps, None);
+    assert_eq!(parsed.keys[1].rate_bps, Some(0));
+}
+
+#[test]
 fn a_token_issue_request_names_its_device_only_when_it_has_one() {
     let epochs = vec![TokenEpochRequest {
         epoch: 498112,
         blinded: vec!["YmxpbmQ".to_owned()],
+        token_key_id: None,
     }];
     // An unregistered client's body is byte-identical to the original wire.
     let anonymous = TokenIssueRequest {
