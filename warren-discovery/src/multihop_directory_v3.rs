@@ -1087,11 +1087,7 @@ mod tests {
 
     #[test]
     fn a_build_ships_v3_trust_where_its_anchors_hold_composite_keys() {
-        assert!(matches!(
-            DirectoryTrustV3::shipped(Environment::Prod),
-            Err(DirectoryTrustError::Unprovisioned(_))
-        ));
-        for env in [Environment::Beta, Environment::Staging] {
+        for env in Environment::ALL {
             let trust =
                 DirectoryTrustV3::shipped(env).unwrap_or_else(|e| panic!("{}: {e}", env.name()));
             for anchor in [&trust.server.anchor, &trust.root.anchor] {

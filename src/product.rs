@@ -11,8 +11,8 @@
 //! ships; a generic deployer overrides them through the env names below.
 //!
 //! [`Environment`] is the per-environment table: each deployment's API host
-//! and the set of keys a build for it pins. The production keys are not
-//! provisioned yet, and the table says so by failing closed.
+//! and the set of keys a build for it pins. An environment with no key
+//! answers [`UnprovisionedAnchor`] and fails closed.
 //!
 //! [`Environment::anchor_table`] is the typed form of the same anchors (plan
 //! rule R5): each key with its suite, its purpose and its status, read from
@@ -438,6 +438,8 @@ impl AnchorTable {
     }
 }
 
+const PROD_SERVER_KEYS: &str = include_str!("anchors/prod/server.keys");
+const PROD_MULTIHOP_ROOT_KEYS: &str = include_str!("anchors/prod/multihop_root.keys");
 const BETA_SERVER_KEYS: &str = include_str!("anchors/beta/server.keys");
 const BETA_MULTIHOP_ROOT_KEYS: &str = include_str!("anchors/beta/multihop_root.keys");
 const STAGING_SERVER_KEYS: &str = include_str!("anchors/staging/server.keys");
@@ -455,6 +457,10 @@ pub struct UnprovisionedAnchor {
     pub anchor: Anchor,
 }
 
+/// Server signing keys pinned by a production build.
+const PROD_SERVER_PUBKEYS_HEX: &[&str] =
+    &["f8712a9b80a663ba2a1f2fe37520346930745e4c4bcb69151d577f652e3cfc78"];
+
 /// Server signing keys pinned by a beta build.
 const BETA_SERVER_PUBKEYS_HEX: &[&str] = &[SERVER_PUBKEY_HEX];
 
@@ -463,8 +469,10 @@ const BETA_SERVER_PUBKEYS_HEX: &[&str] = &[SERVER_PUBKEY_HEX];
 const STAGING_SERVER_PUBKEYS_HEX: &[&str] =
     &["c3faea010eb8f24476238314b3f2c6f1b4951bb9fafb117b59ab1f9e6598accb"];
 
-/// Multi-hop root keys. Staging's directory is still minted with beta's
-/// offline operational and root keys.
+/// Multi-hop root keys. Production has a root of its own; staging's directory
+/// is still minted with beta's offline operational and root keys.
+const PROD_MULTIHOP_ROOT_PUBKEYS_HEX: &[&str] =
+    &["b615ca773fef303678955afb2f92ea3aacbc0a6181a04a2eccea1c1759e7d0d1"];
 const BETA_MULTIHOP_ROOT_PUBKEYS_HEX: &[&str] = &[MULTIHOP_ROOT_PUBKEY_HEX];
 const STAGING_MULTIHOP_ROOT_PUBKEYS_HEX: &[&str] = &[MULTIHOP_ROOT_PUBKEY_HEX];
 
@@ -511,15 +519,7 @@ impl Environment {
     /// [`UnprovisionedAnchor`] for an environment that has no key yet.
     pub const fn server_pubkeys_hex(self) -> Result<&'static [&'static str], UnprovisionedAnchor> {
         match self {
-            // PRODUCTION KEY NOT PROVISIONED. Where it is generated and where
-            // its offline half lives is the operator's decision. Until its
-            // public half is written here and shipped in a client release, a
-            // prod build trusts no server key at all, and no production stack
-            // may sign.
-            Environment::Prod => Err(UnprovisionedAnchor {
-                environment: self,
-                anchor: Anchor::ServerKey,
-            }),
+            Environment::Prod => Ok(PROD_SERVER_PUBKEYS_HEX),
             Environment::Beta => Ok(BETA_SERVER_PUBKEYS_HEX),
             Environment::Staging => Ok(STAGING_SERVER_PUBKEYS_HEX),
         }
@@ -535,15 +535,8 @@ impl Environment {
     /// [`UnprovisionedAnchor`] for an environment that has no key yet.
     pub const fn anchor_table(self, anchor: Anchor) -> Result<AnchorTable, UnprovisionedAnchor> {
         let keys = match (self, anchor) {
-            // PRODUCTION ANCHORS NOT PROVISIONED: they are generated hybrid
-            // from their first version, after the routes whose signature is
-            // a set exist, so production never pins an Ed25519-only key.
-            (Environment::Prod, _) => {
-                return Err(UnprovisionedAnchor {
-                    environment: self,
-                    anchor,
-                });
-            }
+            (Environment::Prod, Anchor::ServerKey) => PROD_SERVER_KEYS,
+            (Environment::Prod, Anchor::MultihopRoot) => PROD_MULTIHOP_ROOT_KEYS,
             (Environment::Beta, Anchor::ServerKey) => BETA_SERVER_KEYS,
             (Environment::Beta, Anchor::MultihopRoot) => BETA_MULTIHOP_ROOT_KEYS,
             (Environment::Staging, Anchor::ServerKey) => STAGING_SERVER_KEYS,
@@ -568,12 +561,7 @@ impl Environment {
         self,
     ) -> Result<&'static [&'static str], UnprovisionedAnchor> {
         match self {
-            // PRODUCTION ROOT NOT PROVISIONED, for the same reason as the
-            // production server key.
-            Environment::Prod => Err(UnprovisionedAnchor {
-                environment: self,
-                anchor: Anchor::MultihopRoot,
-            }),
+            Environment::Prod => Ok(PROD_MULTIHOP_ROOT_PUBKEYS_HEX),
             Environment::Beta => Ok(BETA_MULTIHOP_ROOT_PUBKEYS_HEX),
             Environment::Staging => Ok(STAGING_MULTIHOP_ROOT_PUBKEYS_HEX),
         }
@@ -639,23 +627,52 @@ mod tests {
     }
 
     #[test]
-    fn the_production_server_key_fails_closed_until_it_is_provisioned() {
+    fn production_pins_its_own_keys_and_no_other_environments() {
         assert_eq!(
             Environment::Prod.server_pubkeys_hex(),
-            Err(UnprovisionedAnchor {
-                environment: Environment::Prod,
-                anchor: Anchor::ServerKey,
-            }),
-            "no production key exists yet: a prod build must refuse every signed list \
-             rather than fall back to another environment's key"
+            Ok(&["f8712a9b80a663ba2a1f2fe37520346930745e4c4bcb69151d577f652e3cfc78"][..]),
+            "a prod build pins the production server key generated on 2026-12-13"
         );
         assert_eq!(
             Environment::Prod.multihop_root_pubkeys_hex(),
-            Err(UnprovisionedAnchor {
-                environment: Environment::Prod,
-                anchor: Anchor::MultihopRoot,
-            })
+            Ok(&["b615ca773fef303678955afb2f92ea3aacbc0a6181a04a2eccea1c1759e7d0d1"][..])
         );
+        for other in [Environment::Beta, Environment::Staging] {
+            assert_ne!(
+                Environment::Prod.server_pubkeys_hex(),
+                other.server_pubkeys_hex(),
+                "production must never trust a key another environment's host holds"
+            );
+            assert_ne!(
+                Environment::Prod.multihop_root_pubkeys_hex(),
+                other.multihop_root_pubkeys_hex()
+            );
+        }
+    }
+
+    #[test]
+    fn each_legacy_pin_is_the_legacy_row_of_its_anchor_table() {
+        for env in Environment::ALL {
+            for (anchor, pins) in [
+                (Anchor::ServerKey, env.server_pubkeys_hex()),
+                (Anchor::MultihopRoot, env.multihop_root_pubkeys_hex()),
+            ] {
+                let pins = pins.expect("provisioned");
+                let legacy: Vec<&str> = env
+                    .anchor_table(anchor)
+                    .expect("provisioned")
+                    .keys()
+                    .expect("parses")
+                    .iter()
+                    .filter(|k| k.alg == SigAlg::Ed25519Legacy)
+                    .map(|k| k.public_key_hex)
+                    .collect();
+                assert_eq!(
+                    legacy, pins,
+                    "{env:?} {anchor:?}: the frozen routes and the typed table pin one key"
+                );
+            }
+        }
     }
 
     #[test]
@@ -722,7 +739,10 @@ mod tests {
 
     #[test]
     fn an_unprovisioned_anchor_names_the_environment_and_the_anchor() {
-        let err = Environment::Prod.server_pubkeys_hex().unwrap_err();
+        let err = UnprovisionedAnchor {
+            environment: Environment::Prod,
+            anchor: Anchor::ServerKey,
+        };
         assert_eq!(
             err.to_string(),
             "the prod server signing key is not provisioned"
@@ -731,7 +751,7 @@ mod tests {
 
     #[test]
     fn every_provisioned_anchor_has_its_typed_keys_and_keeps_its_legacy_pins() {
-        for env in [Environment::Beta, Environment::Staging] {
+        for env in Environment::ALL {
             for anchor in Anchor::ALL {
                 let table = env.anchor_table(anchor).expect("provisioned");
                 let keys = table.keys().expect("the table parses");
@@ -783,22 +803,9 @@ mod tests {
     }
 
     #[test]
-    fn production_has_no_typed_anchor_yet() {
-        for anchor in Anchor::ALL {
-            assert_eq!(
-                Environment::Prod.anchor_table(anchor),
-                Err(UnprovisionedAnchor {
-                    environment: Environment::Prod,
-                    anchor
-                })
-            );
-        }
-    }
-
-    #[test]
     fn no_current_key_is_held_by_two_anchors_or_two_environments() {
         let mut seen: Vec<KeyId> = Vec::new();
-        for env in [Environment::Beta, Environment::Staging] {
+        for env in Environment::ALL {
             for anchor in Anchor::ALL {
                 let table = env.anchor_table(anchor).expect("provisioned");
                 for key in table.keys().expect("parses") {
@@ -818,7 +825,7 @@ mod tests {
 
     #[test]
     fn every_key_prints_back_as_the_row_of_its_file() {
-        for env in [Environment::Beta, Environment::Staging] {
+        for env in Environment::ALL {
             for anchor in Anchor::ALL {
                 let table = env.anchor_table(anchor).expect("provisioned");
                 let file: Vec<&str> = table
