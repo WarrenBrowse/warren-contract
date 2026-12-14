@@ -57,6 +57,13 @@ pub struct RelayListV3 {
     /// older than the field ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evicted: Vec<String>,
+    /// Hex of the seal rotation statements the exits signed with their node
+    /// keys (warrenguard `seal_rotation`), one per exit that serves one. Each
+    /// names its node, and a client verifies it against the identity key the
+    /// signed multi-hop directory names for that node: this envelope only
+    /// carries it. Absent when empty, as `evicted` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seal_rotations: Vec<String>,
 }
 
 /// Why a relay list envelope is refused.
@@ -109,9 +116,15 @@ pub fn verify_relay_list_v3(
         .iter()
         .map(|id| crate::json_io::decode_endpoint_id(id))
         .collect::<Result<Vec<_>, _>>()?;
+    let seal_rotations = list
+        .seal_rotations
+        .iter()
+        .filter_map(|statement| hex::decode(statement).ok())
+        .collect();
     Ok(VerifiedRelayList {
         relays: WarrenRelayList::new(relays),
         evicted,
+        seal_rotations,
         generation: list.generation,
         signed_at: list.signed_at,
         expires_at: list.expires_at,
@@ -381,6 +394,7 @@ mod tests {
                             signed_at: NOW,
                             expires_at: NOW + 60,
                             evicted: Vec::new(),
+                            seal_rotations: Vec::new(),
                         },
                         signers,
                     )
@@ -649,7 +663,29 @@ mod tests {
             signed_at: NOW,
             expires_at: NOW + 60,
             evicted,
+            seal_rotations: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_seal_rotation_statements_reach_the_verified_list_and_a_non_hex_one_is_dropped() {
+        let server = composite("server", 1);
+        let list = RelayListV3 {
+            seal_rotations: vec!["0a0b".to_owned(), "not hex".to_owned(), "ff".to_owned()],
+            ..relay_list_naming(Vec::new())
+        };
+        let raw = wire(&sign_relay_list_v3(&list, &[&server]).unwrap());
+
+        let verified = verify_relay_list_v3(&raw, &trust(&[&server])).unwrap();
+
+        assert_eq!(verified.seal_rotations, vec![vec![0x0a, 0x0b], vec![0xff]]);
+    }
+
+    #[test]
+    fn a_list_without_seal_rotations_keeps_the_body_an_older_api_signs() {
+        let body = serde_json::to_string(&relay_list_naming(Vec::new())).unwrap();
+
+        assert!(!body.contains("seal_rotations"), "{body}");
     }
 
     #[test]

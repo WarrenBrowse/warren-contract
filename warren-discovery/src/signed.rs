@@ -396,6 +396,12 @@ pub struct VerifiedRelayList {
     /// [`crate::ListJudge::with_evicted`]. The frozen formats carry no
     /// eviction: empty from them.
     pub evicted: Vec<warrenguard_wire::WarrenPubkey>,
+    /// The seal rotation statements the list carries, still unverified:
+    /// each is checked against the node key the signed multi-hop directory
+    /// names (warrenguard `SignedSealRotation::apply_to`). An entry that is
+    /// not hex is dropped, so the client seals to the directory's keys for
+    /// that node. The frozen formats carry none.
+    pub seal_rotations: Vec<Vec<u8>>,
     /// Monotonic content version (anti-rollback high-water mark).
     pub generation: u64,
     /// Unix epoch seconds the list was signed.
@@ -841,6 +847,7 @@ pub fn verify_signed_relay_list_any(
     Ok(VerifiedRelayList {
         relays: WarrenRelayList::new(relays?),
         evicted: Vec::new(),
+        seal_rotations: Vec::new(),
         generation: signed.generation,
         signed_at: signed.signed_at,
         expires_at: signed.expires_at,
