@@ -1,4 +1,4 @@
-//! Replays the shared golden vector `vectors/list_judge_v1.json`.
+//! Replays the shared golden vector `vectors/list_judge_v2.json`.
 //!
 //! The list judge decides which exits a fresh selection may dial, and the
 //! TypeScript SDK and the vectors repo's own reference reimplement it from
@@ -15,7 +15,7 @@ use warren_discovery_core::{
     Candidacy, ListJudge, ListVersion, NodeMarks, STALE_MARK_MAX_AGE_SECS,
 };
 
-const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../vectors/list_judge_v1.json");
+const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../vectors/list_judge_v2.json");
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +73,8 @@ struct JudgeCase {
     expect: Vec<Expectation>,
     #[serde(default)]
     spell_list_keys: Spelling,
+    #[serde(default)]
+    evicted_keys_hex: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -118,11 +120,11 @@ impl From<Version> for ListVersion {
 
 fn raw() -> String {
     std::fs::read_to_string(PATH)
-        .expect("read vectors/list_judge_v1.json (run `git submodule update --init vectors` once)")
+        .expect("read vectors/list_judge_v2.json (run `git submodule update --init vectors` once)")
 }
 
 fn vector() -> Vector {
-    serde_json::from_str(&raw()).expect("parse vectors/list_judge_v1.json")
+    serde_json::from_str(&raw()).expect("parse vectors/list_judge_v2.json")
 }
 
 /// The number of entries of the top-level array `field`, counted on the
@@ -153,7 +155,7 @@ fn spelled(hex_str: &str, spelling: Spelling) -> String {
 fn the_vector_pins_this_crates_stale_window_and_candidacy_semantics() {
     let v = vector();
 
-    assert_eq!(v.schema, "list_judge/v1");
+    assert_eq!(v.schema, "list_judge/v2");
     assert_eq!(v.stale_mark_max_age_secs, STALE_MARK_MAX_AGE_SECS);
     let semantics: Vec<(Verdict, Semantics)> = [
         Candidacy::Candidate,
@@ -198,6 +200,13 @@ fn every_list_judge_case_gives_the_vectors_verdict() {
             }),
             case.list_age_secs.unwrap_or(u64::MAX),
             case.list_expired,
+        )
+        .with_evicted(
+            &case
+                .evicted_keys_hex
+                .iter()
+                .map(|k| warrenguard_wire::WarrenPubkey::from_bytes(key(k)))
+                .collect::<Vec<_>>(),
         );
         assert!(!case.expect.is_empty(), "{} asks about no key", case.name);
         for expectation in &case.expect {

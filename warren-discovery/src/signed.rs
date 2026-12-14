@@ -392,6 +392,10 @@ struct UnsignedRelayList<'a> {
 pub struct VerifiedRelayList {
     /// Resolved nodes (parsed pubkeys + endpoints).
     pub relays: WarrenRelayList,
+    /// The exits the list names as evicted, for
+    /// [`crate::ListJudge::with_evicted`]. The frozen formats carry no
+    /// eviction: empty from them.
+    pub evicted: Vec<warrenguard_wire::WarrenPubkey>,
     /// Monotonic content version (anti-rollback high-water mark).
     pub generation: u64,
     /// Unix epoch seconds the list was signed.
@@ -836,6 +840,7 @@ pub fn verify_signed_relay_list_any(
         signed.nodes.into_iter().map(json_node_to_warren).collect();
     Ok(VerifiedRelayList {
         relays: WarrenRelayList::new(relays?),
+        evicted: Vec::new(),
         generation: signed.generation,
         signed_at: signed.signed_at,
         expires_at: signed.expires_at,

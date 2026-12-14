@@ -107,10 +107,10 @@ impl Listing {
 ///   which only the signer can produce (the 2026-08-29 class: a pinned client
 ///   must not be walled by it).
 ///
-/// Residual, by design: during a genuine API stall an evicted exit the
-/// directory still names can be dialled. The lasting eviction is a
-/// republished directory; a signed eviction marker distinct from silence
-/// would close it and is not built.
+/// An exit the signed list names as evicted ([`Self::with_evicted`]) is
+/// withdrawn in every shape, the stall shape and an expired list included.
+/// The lasting eviction stays a republished directory: a client that never
+/// read a list carrying the eviction still judges the node by its absence.
 ///
 /// For operators: the stall shape, in which an absent node becomes unknown,
 /// is produced not only by an API stall but by a directory that names many
@@ -126,6 +126,7 @@ impl Listing {
 #[derive(Debug, Clone)]
 pub struct ListJudge {
     listings: std::collections::HashMap<[u8; 32], Listing>,
+    list_young: bool,
     stale_believed: bool,
     most_fleet_fresh: bool,
     list_withdraws: bool,
@@ -155,13 +156,33 @@ impl ListJudge {
                 (key, listing)
             })
             .collect();
+        let list_young = list_age_secs < STALE_MARK_MAX_AGE_SECS;
         let most_fleet_fresh = most_fleet_fresh(listings.values().copied());
         Self {
-            stale_believed: list_age_secs < STALE_MARK_MAX_AGE_SECS && most_fleet_fresh,
+            list_young,
+            stale_believed: list_young && most_fleet_fresh,
             most_fleet_fresh,
             list_withdraws: !list_expired,
             listings,
         }
+    }
+
+    /// Withdraws the exits the signed list names as evicted
+    /// ([`crate::VerifiedRelayList::evicted`]), whatever the list's age, its
+    /// expiry or the share of the fleet it shows fresh, and counts the fresh
+    /// share over the fleet without them: the operator retired them, so they
+    /// are not part of the fleet that serves.
+    #[must_use]
+    pub fn with_evicted<'a>(
+        mut self,
+        evicted: impl IntoIterator<Item = &'a warrenguard_wire::WarrenPubkey>,
+    ) -> Self {
+        for key in evicted {
+            self.listings.remove(key.as_bytes());
+        }
+        self.most_fleet_fresh = most_fleet_fresh(self.listings.values().copied());
+        self.stale_believed = self.list_young && self.most_fleet_fresh;
+        self
     }
 
     /// What a selection may do with the node of `key`: ask
@@ -622,5 +643,46 @@ mod tests {
             assert!(!DRAINED.candidacy(marks).may_dial());
             assert_eq!(LIVE.candidacy(marks), Candidacy::Candidate);
         }
+    }
+
+    fn evicted(k: u8) -> [warrenguard_wire::WarrenPubkey; 1] {
+        [warrenguard_wire::WarrenPubkey::from_bytes([k; 32])]
+    }
+
+    #[test]
+    fn an_evicted_exit_stays_withdrawn_in_the_stall_shape() {
+        let stalled = judge(4, &[(1, LIVE)], 30, false);
+        assert_eq!(stalled.candidacy(&[2; 32]), Candidacy::Unknown);
+
+        let evicted = judge(4, &[(1, LIVE)], 30, false).with_evicted(&evicted(2));
+
+        assert_eq!(evicted.candidacy(&[2; 32]), Candidacy::Withdrawn);
+        assert_eq!(evicted.candidacy(&[3; 32]), Candidacy::Unknown);
+    }
+
+    #[test]
+    fn an_evicted_exit_the_list_still_carries_is_withdrawn_past_the_expiry() {
+        let held = judge(2, &[(1, LIVE), (2, LIVE)], u64::MAX, true).with_evicted(&evicted(2));
+
+        assert_eq!(held.candidacy(&[2; 32]), Candidacy::Withdrawn);
+        assert_eq!(held.candidacy(&[1; 32]), Candidacy::Candidate);
+    }
+
+    #[test]
+    fn an_evicted_exit_leaves_the_fleet_the_fresh_share_is_counted_over() {
+        let before = judge(3, &[(1, LIVE)], 30, false);
+        assert_eq!(before.candidacy(&[3; 32]), Candidacy::Unknown);
+
+        let after = judge(3, &[(1, LIVE)], 30, false).with_evicted(&evicted(2));
+
+        assert_eq!(after.candidacy(&[3; 32]), Candidacy::Withdrawn);
+    }
+
+    #[test]
+    fn evicting_a_key_the_directory_does_not_name_changes_nothing() {
+        let judged = judge(2, &[(1, LIVE)], 30, false).with_evicted(&evicted(9));
+
+        assert_eq!(judged.candidacy(&[2; 32]), Candidacy::Withdrawn);
+        assert_eq!(judged.candidacy(&[1; 32]), Candidacy::Candidate);
     }
 }

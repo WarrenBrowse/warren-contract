@@ -50,6 +50,13 @@ pub struct RelayListV3 {
     pub signed_at: u64,
     /// Unix seconds after which the list is stale (anti-freeze).
     pub expires_at: u64,
+    /// Node ids (as `nodes[].id`) of the exits the operator evicted. A
+    /// client withdraws each one in every shape of the list
+    /// ([`crate::ListJudge::with_evicted`]); absent when empty, so a list
+    /// that evicts nobody keeps the body an older API signs, and a reader
+    /// older than the field ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evicted: Vec<String>,
 }
 
 /// Why a relay list envelope is refused.
@@ -97,8 +104,14 @@ pub fn verify_relay_list_v3(
         .into_iter()
         .map(json_node_to_warren)
         .collect::<Result<Vec<_>, _>>()?;
+    let evicted = list
+        .evicted
+        .iter()
+        .map(|id| crate::json_io::decode_endpoint_id(id))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(VerifiedRelayList {
         relays: WarrenRelayList::new(relays),
+        evicted,
         generation: list.generation,
         signed_at: list.signed_at,
         expires_at: list.expires_at,
@@ -367,6 +380,7 @@ mod tests {
                             generation: 3,
                             signed_at: NOW,
                             expires_at: NOW + 60,
+                            evicted: Vec::new(),
                         },
                         signers,
                     )
@@ -625,6 +639,69 @@ mod tests {
                 &trust(&[&server])
             ),
             Err(IssuerDirectoryV3Error::PathMismatch)
+        ));
+    }
+
+    fn relay_list_naming(evicted: Vec<String>) -> RelayListV3 {
+        RelayListV3 {
+            nodes: Vec::new(),
+            generation: 3,
+            signed_at: NOW,
+            expires_at: NOW + 60,
+            evicted,
+        }
+    }
+
+    #[test]
+    fn the_evicted_exits_reach_the_verified_list() {
+        let server = composite("server", 1);
+        let id = warren_contract::ss58::encode(&[7; 32]);
+        let raw = wire(&sign_relay_list_v3(&relay_list_naming(vec![id]), &[&server]).unwrap());
+
+        let verified = verify_relay_list_v3(&raw, &trust(&[&server])).unwrap();
+
+        assert_eq!(
+            verified.evicted,
+            vec![warrenguard_wire::WarrenPubkey::from_bytes([7; 32])]
+        );
+    }
+
+    #[test]
+    fn a_list_that_evicts_nobody_keeps_the_body_an_older_api_signs() {
+        let body = serde_json::to_string(&relay_list_naming(Vec::new())).unwrap();
+
+        assert!(!body.contains("evicted"), "{body}");
+    }
+
+    #[test]
+    fn a_reader_older_than_the_eviction_field_still_reads_a_list_carrying_it() {
+        #[derive(Deserialize)]
+        struct Older {
+            nodes: Vec<JsonNode>,
+            generation: u64,
+        }
+        let id = warren_contract::ss58::encode(&[7; 32]);
+        let body = serde_json::to_string(&relay_list_naming(vec![id])).unwrap();
+
+        let older: Older = serde_json::from_str(&body).unwrap();
+
+        assert!(older.nodes.is_empty());
+        assert_eq!(older.generation, 3);
+    }
+
+    #[test]
+    fn rejects_a_list_whose_evicted_id_is_malformed() {
+        let server = composite("server", 1);
+        let raw = wire(
+            &sign_relay_list_v3(&relay_list_naming(vec!["not-a-key".to_owned()]), &[&server])
+                .unwrap(),
+        );
+
+        let verdict = verify_relay_list_v3(&raw, &trust(&[&server]));
+
+        assert!(matches!(
+            verdict,
+            Err(RelayListV3Error::Node(JsonError::InvalidEndpointId(_)))
         ));
     }
 }
