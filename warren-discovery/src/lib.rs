@@ -33,6 +33,7 @@ mod query;
 mod relay;
 mod roster;
 mod rtt;
+mod seal_rotation;
 mod selector;
 mod signed;
 #[cfg(test)]
@@ -111,6 +112,7 @@ pub use roster::{
     sign_roster, verify_roster, verify_roster_any,
 };
 pub use rtt::{DEFAULT_RTT_TTL_SECS, EndpointId, RttCache};
+pub use seal_rotation::apply_seal_rotations;
 pub use selector::{SelectorError, WarrenRelaySelector};
 pub use signed::{
     JsonEgress, JsonEndpoint, JsonListener, JsonLocation, JsonNode, SIGNED_VERSION,
