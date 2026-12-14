@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The gate's offline `cargo metadata --no-deps` resolves the [patch] to the
       # sibling engine, so clone it (same step as the checks job).
       - name: checkout warrenguard engine
@@ -46,7 +46,7 @@ jobs:
           rm -rf ../warrenguard
           git clone --quiet "${URL}" ../warrenguard
           git -C ../warrenguard checkout --quiet "${REV}"
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
       - name: single-home dependency-direction gate
         run: bash scripts/ci/anti-refrag.sh
 
@@ -59,7 +59,7 @@ jobs:
     steps:
       # The test binaries replay the shared golden vectors (warren-vectors),
       # checked out as the `vectors/` submodule.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
       # The root [patch] redirects the pinned warrenguard git deps to the
@@ -95,10 +95,10 @@ jobs:
             echo "${MISMATCH}"
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
